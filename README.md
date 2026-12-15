@@ -1,4 +1,4 @@
-# freshbooks-time
+# FreshFreaks
 
 A local web page for logging what you did each day and uploading the
 month to FreshBooks as time entries.
@@ -7,17 +7,17 @@ One Python file, standard library only (Python 3.9+).
 
 ## Run
 
-Open **FreshBooks** from `~/Applications` (Spotlight or the Dock). It starts a
+Open **FreshFreaks** from `~/Applications` (Spotlight or the Dock). It starts a
 small local server in the background, if it is not already running, and opens
 the page at `http://127.0.0.1:8765/`. Everything else happens in the page.
 
-The app is a tiny launcher that runs `freshbooks.py` from this folder. To
+The app is a tiny launcher that runs `freshfreaks.py` from this folder. To
 create it again (new Mac, or after moving this folder), run this once from
 this folder:
 
 ```
-osacompile -o ~/Applications/FreshBooks.app \
-  -e "do shell script \"'$(command -v python3)' '$PWD/freshbooks.py' > /dev/null 2>&1 &\""
+osacompile -o ~/Applications/FreshFreaks.app \
+  -e "do shell script \"'$(command -v python3)' '$PWD/freshfreaks.py' > /dev/null 2>&1 &\""
 ```
 
 ## First-time setup (in the page's Setup panel)
@@ -45,7 +45,7 @@ osacompile -o ~/Applications/FreshBooks.app \
 
 - Your activity log: `log/YYYY-MM.txt` next to the script (plain text, ignored
   by git).
-- Credentials and tokens: `~/.config/freshbooks-time/config.json`, readable
+- Credentials and tokens: `~/.config/freshfreaks/config.json`, readable
   only by you.
 
 The server listens on `127.0.0.1` only and keeps running until you log out.

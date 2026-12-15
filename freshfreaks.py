@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""FreshBooks time log: log daily activities in a local web page and upload
+"""FreshFreaks: log daily activities in a local web page and upload
 them to FreshBooks as time entries.
 
-Opened by the FreshBooks app in ~/Applications (see README), which runs this
+Opened by the FreshFreaks app in ~/Applications (see README), which runs this
 file: it starts the local server in the background if needed and opens the
 page. Everything else happens in the page. Python 3.9+, standard library only.
 
 Data: log/YYYY-MM.txt next to this file (plain text, one block per day).
-Credentials: ~/.config/freshbooks-time/config.json, readable only by you.
+Credentials: ~/.config/freshfreaks/config.json, readable only by you.
 """
 import argparse
 import json
@@ -28,7 +28,7 @@ API = "https://api.freshbooks.com"
 AUTH_URL = "https://auth.freshbooks.com/oauth/authorize/"
 TOKEN_URL = API + "/auth/oauth/token"
 SCOPES = "user:profile:read user:time_entries:read user:time_entries:write"
-CONFIG_DIR = os.path.expanduser("~/.config/freshbooks-time")
+CONFIG_DIR = os.path.expanduser("~/.config/freshfreaks")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 LOG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "log")
 TEMPLATE_FIELDS = ("client_id", "project_id", "service_id", "task_id",
@@ -488,7 +488,7 @@ PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FreshBooks</title>
+<title>FreshFreaks</title>
 <style>
   :root {
     --bg: #f6f6f4; --card: #fff; --text: #1d1d1f; --muted: #6e6e73;
@@ -593,7 +593,7 @@ async function call(method, path, body) {
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
-    throw new Error("The FreshBooks app is not running. Open it again, then reload this page.");
+    throw new Error("FreshFreaks is not running. Open it again, then reload this page.");
   }
   const data = await r.json();
   if (!r.ok) throw new Error(data.error || "Request failed");
@@ -811,7 +811,7 @@ def is_running(port):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Open the FreshBooks time log page.")
+    p = argparse.ArgumentParser(description="Open the FreshFreaks page.")
     p.add_argument("--port", type=int, default=8765, help=argparse.SUPPRESS)
     p.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
@@ -829,7 +829,7 @@ def main():
                 break
             time.sleep(0.1)
         else:
-            sys.exit("The FreshBooks time log could not start.")
+            sys.exit("FreshFreaks could not start.")
     webbrowser.open(f"http://127.0.0.1:{args.port}/")
 
 
