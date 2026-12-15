@@ -8,7 +8,7 @@ One Python file, standard library only (Python 3.9+).
 ## Run
 
 ```
-./timelog
+./freshbooks
 ```
 
 This starts a small local server in the background (if it is not already
@@ -44,3 +44,6 @@ happens in the page.
   only by you.
 
 The server listens on `127.0.0.1` only and keeps running until you log out.
+
+To run it as just `freshbooks` from anywhere, link it into a folder on your
+`PATH`, for example `ln -s "$PWD/freshbooks" ~/.local/bin/freshbooks`.
