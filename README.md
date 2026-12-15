@@ -2,31 +2,38 @@
 
 # FreshFreaks
 
-A small Mac app for people who have to log their work in FreshBooks every day
-and keep forgetting. You type what you did into a simple page on your own
+I have to log my work in FreshBooks every day, and I kept forgetting. So I
+made myself a small Mac app: I type what I did into a simple page on my own
 computer, and at the end of the month one button uploads everything to
 FreshBooks as time entries.
+
+I'm sharing it in case you have the same problem. Before you use it, please
+read the warning below. I mean it.
 
 ![The FreshFreaks page: one row per day, missing weekdays highlighted](docs/screenshot.png)
 
 > [!CAUTION]
 > # ⚠️ THIS IS HEAVILY AI-GENERATED CODE. READ THIS FIRST.
 >
-> - **Almost all of this code was written by an AI** (Claude), directed by one
->   person in a chat session.
-> - **Nobody has reviewed the code.** No human has read it line by line.
+> - **I did not write most of this code. An AI did** (Claude), while I told it
+>   what I wanted in a chat session.
+> - **I have not reviewed the code.** Nobody has read it line by line, me
+>   included.
 > - **There are no automated tests.**
-> - **The only real-world testing** is that the author connected it to their own
->   FreshBooks account and used it. Nothing else has been checked: not other
->   account types, not other setups, not edge cases.
+> - **The only thing I actually tested** is the integration with FreshBooks, on
+>   my own account, for my own use. I have not checked other account types,
+>   other setups, or edge cases.
 > - **It creates real time entries in your FreshBooks account**, which can end up
 >   on invoices. Check what it uploaded, every time.
 > - **It stores your FreshBooks app secret and access tokens in a plain file** on
 >   your computer (`~/.config/freshfreaks/config.json`, readable only by your
 >   user account).
-> - It is not affiliated with, endorsed by, or supported by FreshBooks.
+> - I am not affiliated with FreshBooks, and they do not endorse or support
+>   this.
 >
-> **Use it at your own risk.** If that makes you uncomfortable, do not use it.
+> **You use this at your own risk.** I can't promise it works for you, and I'm
+> not responsible for what it does to your FreshBooks data. If that makes you
+> uncomfortable, please don't use it.
 
 ## Contents
 
@@ -52,15 +59,17 @@ FreshBooks as time entries.
 - **Upload to FreshBooks** creates one time entry per day, using the project,
   service and billable setting you chose once during setup.
 
-It fits best if most of your days go to the same project and service. Every
-upload uses that one combination; only the hours and the description change.
+I built it for how I work: nearly all my days go to the same project and
+service. Every upload uses that one combination; only the hours and the
+description change. If your days are split across several projects, this will
+not fit you well.
 
 ## Not technical? Let an AI help you
 
-You do not need to understand the rest of this page. An AI assistant that can
-run commands on your Mac (for example Claude Code, or a similar coding
-assistant) can do the installation with you. Copy this and paste it to the
-assistant:
+You do not need to understand the rest of this page. I built this with an AI,
+and you can install it with one too. An AI assistant that can run commands on
+your Mac (for example Claude Code, or a similar coding assistant) can do the
+installation with you. Copy this and paste it to the assistant:
 
 ```
 I want to install FreshFreaks on my Mac. It is a small app that logs my daily
@@ -90,7 +99,7 @@ If your assistant can only chat and cannot run commands, it can still help:
 paste this whole README to it and ask it to guide you through each step, one
 at a time. You will then type the commands yourself in the **Terminal** app.
 
-Good questions to ask the assistant when you get stuck:
+Questions I'd ask the assistant when you get stuck:
 
 - "The README says to open Terminal. Where is that and what do I type?"
 - "I see this error: (paste the error). What does it mean?"
@@ -106,7 +115,8 @@ Good questions to ask the assistant when you get stuck:
 | A FreshBooks login that can track time | You can add a time entry by hand in FreshBooks | Ask whoever owns the FreshBooks account |
 | A web browser | | |
 
-Nothing else is installed: no packages, no accounts besides FreshBooks.
+That's all. I kept it free of extra packages, and the only account you need is
+FreshBooks.
 
 ## Install
 
@@ -132,7 +142,7 @@ code in that folder. If you do move the folder, run `./make-app.sh` again from
 its new place.
 
 **Not on a Mac?** Skip `./make-app.sh` and start it with
-`python3 freshfreaks.py` instead. This is untested.
+`python3 freshfreaks.py` instead. I have never tried this, so expect surprises.
 
 ## Connect it to FreshBooks (once)
 
@@ -152,8 +162,9 @@ FreshBooks only lets outside tools in if you register them. You do this once.
    | Redirect URI | `https://localhost/callback` |
    | Scopes | `user:profile:read`, `user:time_entries:read`, `user:time_entries:write` |
 
-   The field names may be worded a little differently. The redirect URI and
-   the three scopes are the parts that must be exact.
+   I wrote these field names from memory, so they may be worded a little
+   differently. The redirect URI and the three scopes are the parts that must
+   be exact.
 3. Save. FreshBooks now shows a **Client ID** and a **Client Secret**. Keep
    that page open.
 
@@ -179,7 +190,7 @@ becomes available.
 
 ## Daily use
 
-- Click into a day and type what you did. One line per activity works well,
+- Click into a day and type what you did. I write one line per activity,
   for example `- fixed the login bug`. It saves when you click elsewhere.
 - Change the hours box if the day was not the usual length. `6:30`, `6.5` and
   `6` all work. Leave it alone to use the hours from your template.
@@ -205,12 +216,12 @@ What to know:
 - A day that already has a time entry in FreshBooks is skipped, so entries you
   added by hand are not doubled.
 - You can upload more than once a month. Only days not yet uploaded are sent.
-- **Open FreshBooks afterwards and check the result.**
+- **Open FreshBooks afterwards and check the result.** I do, and so should you.
 
 ## Where your data lives
 
-Everything stays on your computer. Nothing is sent anywhere except to
-FreshBooks, and only when you connect or upload.
+Everything stays on your computer. I don't collect anything, and nothing is
+sent anywhere except to FreshBooks, and only when you connect or upload.
 
 | What | Where |
 |---|---|
@@ -273,19 +284,20 @@ run `pkill -f "freshfreaks.py --serve"` in Terminal.
 | The app still shows a plain script icon | Remove it from the Dock and drag it back in |
 | Uploads land on the wrong project or service | Fix one entry by hand in FreshBooks, then choose it again as the template in Setup |
 
-If you are stuck, the [AI section](#not-technical-let-an-ai-help-you) above
-applies here too: paste the error to an assistant along with this README.
+If you are stuck, do what I would do: paste the error to an AI assistant along
+with this README (see the [AI section](#not-technical-let-an-ai-help-you)
+above).
 
 ## Changes and contributions
 
-This is a personal tool, shared as it is.
+I made this for myself and I'm sharing it as it is.
 
-- **Want it to work differently? Fork it** and change your own copy. That is
-  the intended way to modify it.
-- Pull requests are not accepted and feature requests are not taken.
-- There is no support. Issues may go unanswered.
+- **Want it to work differently? Fork it** and change your own copy. That's
+  how I'd like any modification to happen.
+- I don't accept pull requests and I don't take feature requests.
+- I don't offer support. If you open an issue, I may not answer.
 
-For anyone reading the code: it is one Python file, `freshfreaks.py`, using
+If you want to read the code: it is one Python file, `freshfreaks.py`, using
 only the standard library. It contains a small local web server, the
 FreshBooks calls, and the page itself (HTML, CSS and JavaScript in one string
 near the bottom). `make-app.sh` builds the Mac launcher, and `icon.svg` is the
