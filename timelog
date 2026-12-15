@@ -1,48 +1,23 @@
 #!/usr/bin/env python3
-"""Log daily activities locally and upload them to FreshBooks as time entries.
+"""Time Log: log daily activities in a local web page and upload them to
+FreshBooks as time entries.
 
-One-time setup:
-  fb_time.py login                    OAuth setup
-  fb_time.py template 2026-12-02      use that day's existing FreshBooks entry
-                                      as the default project/service/hours
+Run it to open the page:
 
-Daily:
-  fb_time.py log "suggested improved public API"
-  fb_time.py log "set up streaming env" -d yesterday      (or -d 2026-12-02, -d 2)
-  fb_time.py log "half day" -t 4:00                       (override hours)
-  fb_time.py show [2026-12]           month so far, with missing weekdays
+    ./timelog
 
-Catching up on missed days:
-  fb_time.py web                      local page: the month at a glance, missing
-                                      weekdays highlighted, fill in and upload
-  fb_time.py app install              put "Time Log" in ~/Applications: double-click
-                                      to open the page, no terminal needed
-  fb_time.py status                   what is missing or not uploaded
-  fb_time.py reminder install [--at 17:30]
-                                      macOS: weekday popup when days are missing
-  fb_time.py reminder uninstall
+Everything else (connecting to FreshBooks, filling in days, uploading the
+month) happens in the page. Python 3.9+, standard library only.
 
-Month end:
-  fb_time.py push [2026-12]           upload days not yet uploaded
-      --dry-run  show only     --yes  no confirmation
-      --force    also upload days that already have entries in FreshBooks
-
-Other:
-  fb_time.py list 2026-12-02          show a day's entries in FreshBooks
-  fb_time.py copy 2026-12-02 2026-12-03..2026-12-11 [--note TEXT] [--weekends]
-                                      [--force] [--dry-run] [--yes]
-
-The log is plain text in ~/freshbooks-time/log/YYYY-MM.txt and can be edited
-by hand. Python 3.9+, standard library only.
+Data: log/YYYY-MM.txt next to this file (plain text, one block per day).
+Credentials: ~/.config/freshbooks-time/config.json, readable only by you.
 """
 import argparse
 import json
 import os
-import plistlib
 import re
 import secrets
-import shlex
-import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -63,21 +38,16 @@ TEMPLATE_FIELDS = ("client_id", "project_id", "service_id", "task_id",
                    "billable", "internal", "identity_id")
 DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(\d+(?:[:.]\d+)?))?(?:\s+#(\d+))?\s*$")
 
-# Fields carried over from the source entry when they are present.
-COPY_FIELDS = ("duration", "note", "client_id", "project_id", "service_id",
-               "task_id", "billable", "internal", "identity_id")
 
 
 # ---------- config ----------
 
-def load_config(require_login=False):
+def load_config():
     try:
         with open(CONFIG_FILE) as f:
             cfg = json.load(f)
     except FileNotFoundError:
         cfg = {}
-    if require_login and not ("refresh_token" in cfg and "business_id" in cfg):
-        sys.exit("Not logged in. Run: fb_time.py login")
     return cfg
 
 
@@ -136,7 +106,7 @@ def refresh(cfg):
 
 def api(cfg, method, path, body=None, params=None):
     if "refresh_token" not in cfg:
-        sys.exit("Not logged in. Run: fb_time.py login")
+        raise ValueError("Not connected to FreshBooks. Open Setup.")
     if time.time() > cfg.get("expires_at", 0) - 60:
         refresh(cfg)
     url = API + path
@@ -168,23 +138,6 @@ def day_bounds(d):
     return utc_iso(start), utc_iso(end - timedelta(seconds=1))
 
 
-def expand_targets(specs, weekends):
-    days = []
-    for spec in specs:
-        if ".." in spec:
-            a, b = (date.fromisoformat(x) for x in spec.split("..", 1))
-            if b < a:
-                sys.exit(f"Bad range: {spec}")
-            d = a
-            while d <= b:
-                if weekends or d.weekday() < 5:
-                    days.append(d)
-                d += timedelta(days=1)
-        else:
-            days.append(date.fromisoformat(spec))
-    return sorted(set(days))
-
-
 # ---------- freshbooks ----------
 
 def entries_for_day(cfg, d):
@@ -201,122 +154,6 @@ def entries_for_day(cfg, d):
     return [e for e in out if e.get("is_logged", True)]
 
 
-def fmt(e):
-    secs = e.get("duration") or 0
-    note = (e.get("note") or "").replace("\n", " / ")
-    return (f"{secs // 3600}:{secs % 3600 // 60:02d}  "
-            f"project={e.get('project_id')} service={e.get('service_id')} "
-            f"billable={e.get('billable')}  {note}")
-
-
-# ---------- commands ----------
-
-def cmd_login(_args):
-    cfg = load_config()
-    for key, label in (("client_id", "Client ID"),
-                       ("client_secret", "Client secret"),
-                       ("redirect_uri", "Redirect URI (exactly as in the app)")):
-        cur = cfg.get(key)
-        val = input(f"{label}{' [keep current]' if cur else ''}: ").strip()
-        if val:
-            cfg[key] = val
-        elif not cur:
-            sys.exit(f"{label} is required.")
-    save_config(cfg)
-
-    url = AUTH_URL + "?" + urllib.parse.urlencode({
-        "response_type": "code", "client_id": cfg["client_id"],
-        "redirect_uri": cfg["redirect_uri"], "scope": SCOPES})
-    print("\nOpen this URL, approve access, then copy the address you are "
-          "redirected to\n(the page itself may fail to load, that is fine):\n")
-    print(url + "\n")
-    pasted = input("Paste the redirected URL (or just the code): ").strip()
-    code = pasted
-    if "code=" in pasted:
-        qs = urllib.parse.parse_qs(urllib.parse.urlparse(pasted).query)
-        code = qs["code"][0]
-
-    tok = http("POST", TOKEN_URL, {
-        "grant_type": "authorization_code",
-        "client_id": cfg["client_id"],
-        "client_secret": cfg["client_secret"],
-        "code": code,
-        "redirect_uri": cfg["redirect_uri"],
-    })
-    store_tokens(cfg, tok)
-
-    me = api(cfg, "GET", "/auth/api/v1/users/me")["response"]
-    members = me.get("business_memberships", [])
-    if not members:
-        sys.exit("No businesses found on this account.")
-    choice = 0
-    if len(members) > 1:
-        for i, m in enumerate(members, 1):
-            print(f"  {i}. {m['business']['name']} ({m.get('role')})")
-        choice = int(input("Which business? ")) - 1
-    cfg["business_id"] = members[choice]["business"]["id"]
-    cfg["identity_id"] = me.get("id")
-    save_config(cfg)
-    print(f"Logged in. Business: {members[choice]['business']['name']}")
-
-
-def cmd_list(args):
-    cfg = load_config(require_login=True)
-    entries = entries_for_day(cfg, date.fromisoformat(args.day))
-    if not entries:
-        print("No entries.")
-    for e in entries:
-        print(f"#{e['id']}  {fmt(e)}")
-
-
-def cmd_copy(args):
-    cfg = load_config(require_login=True)
-    src_day = date.fromisoformat(args.source)
-    source = entries_for_day(cfg, src_day)
-    if not source:
-        sys.exit(f"No entries on {src_day}.")
-    targets = [d for d in expand_targets(args.targets, args.weekends)
-               if d != src_day]
-    if not targets:
-        sys.exit("No target days.")
-
-    print(f"Source {src_day}:")
-    for e in source:
-        print("  " + fmt(e))
-
-    plan = []
-    for d in targets:
-        if not args.force and entries_for_day(cfg, d):
-            print(f"{d} ({d:%a}): already has entries, skipping")
-            continue
-        for e in source:
-            body = {k: e[k] for k in COPY_FIELDS if e.get(k) is not None}
-            body.setdefault("identity_id", cfg.get("identity_id"))
-            if args.note is not None:
-                body["note"] = args.note
-            local_start = parse_utc(e["started_at"]).astimezone()
-            body["started_at"] = utc_iso(
-                datetime.combine(d, local_start.time()).astimezone())
-            body["is_logged"] = True
-            plan.append((d, body))
-
-    if not plan:
-        print("Nothing to create.")
-        return
-    print(f"\nWill create {len(plan)} entr{'y' if len(plan) == 1 else 'ies'}:")
-    for d, body in plan:
-        print(f"  {d} ({d:%a})  {fmt(body)}")
-    if args.dry_run:
-        return
-    if not args.yes and input("Create them? [y/N] ").strip().lower() != "y":
-        print("Cancelled.")
-        return
-
-    path = f"/timetracking/business/{cfg['business_id']}/time_entries"
-    for d, body in plan:
-        r = api(cfg, "POST", path, {"time_entry": body})
-        print(f"  created {d}  #{r.get('time_entry', {}).get('id')}")
-
 
 # ---------- local log ----------
 
@@ -330,17 +167,6 @@ def parse_hours(text):
 
 def fmt_hours(secs):
     return f"{secs // 3600}:{secs % 3600 // 60:02d}"
-
-
-def parse_day_arg(text):
-    today = date.today()
-    if not text or text == "today":
-        return today
-    if text == "yesterday":
-        return today - timedelta(days=1)
-    if text.isdigit():
-        return today.replace(day=int(text))
-    return date.fromisoformat(text)
 
 
 def month_arg(text):
@@ -367,13 +193,14 @@ def read_log(month):
         if m:
             d = date.fromisoformat(m.group(1))
             if d in days:
-                sys.exit(f"{log_path(month)}:{n}: {d} appears twice")
+                raise ValueError(f"{log_path(month)}:{n}: {d} appears twice")
             cur = days[d] = {"secs": parse_hours(m.group(2)) if m.group(2)
                              else default_secs(load_config()),
                              "id": m.group(3), "notes": []}
         elif line.strip():
             if cur is None:
-                sys.exit(f"{log_path(month)}:{n}: text before the first date line")
+                raise ValueError(
+                    f"{log_path(month)}:{n}: text before the first date line")
             cur["notes"].append(line.rstrip())
     return days
 
@@ -399,104 +226,16 @@ def default_secs(cfg):
     return cfg.get("template", {}).get("duration", 8 * 3600)
 
 
-def cmd_log(args):
-    cfg = load_config()
-    d = parse_day_arg(args.day)
-    month = d.strftime("%Y-%m")
-    days = read_log(month)
-    e = days.setdefault(d, {"secs": None, "id": None, "notes": []})
-    if args.hours:
-        e["secs"] = parse_hours(args.hours)
-    elif e["secs"] is None:
-        e["secs"] = default_secs(cfg)
-    for d2 in days.values():
-        if d2["secs"] is None:
-            d2["secs"] = default_secs(cfg)
-    for text in args.text:
-        text = text.strip()
-        e["notes"].append(text if text.startswith("-") else "- " + text)
-    write_log(month, days)
-    print(f"{d} ({d:%a})  {fmt_hours(e['secs'])}")
-    for line in e["notes"]:
-        print("  " + line)
-    if e["id"]:
-        print(f"Warning: {d} was already uploaded (#{e['id']}); this change "
-              "will not reach FreshBooks. Edit it there too.")
-
-
-def cmd_show(args):
-    cfg = load_config()
-    month = month_arg(args.month)
-    days = read_log(month)
-    first = date.fromisoformat(month + "-01")
-    last = (first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-    last = min(last, date.today())
-    total, missing, d = 0, [], first
-    while d <= last:
-        e = days.get(d)
-        if e:
-            secs = e["secs"] if e["secs"] is not None else default_secs(cfg)
-            total += secs
-            state = f"uploaded #{e['id']}" if e["id"] else "not uploaded"
-            print(f"{d} ({d:%a})  {fmt_hours(secs)}  [{state}]")
-            for line in e["notes"]:
-                print("  " + line)
-        elif d.weekday() < 5:
-            missing.append(d)
-        d += timedelta(days=1)
-    print(f"\nTotal: {fmt_hours(total)} over {len(days)} day(s)")
-    if missing:
-        print("Weekdays with nothing logged: "
-              + ", ".join(f"{m.day} ({m:%a})" for m in missing))
-
-
-def cmd_template(args):
-    cfg = load_config(require_login=True)
-    d = date.fromisoformat(args.day)
-    entries = entries_for_day(cfg, d)
-    if not entries:
-        sys.exit(f"No entries in FreshBooks on {d}.")
-    e = entries[0]
-    if len(entries) > 1:
-        for i, x in enumerate(entries, 1):
-            print(f"  {i}. {fmt(x)}")
-        e = entries[int(input("Which one? ")) - 1]
-    tpl = {k: e[k] for k in TEMPLATE_FIELDS if e.get(k) is not None}
-    tpl.setdefault("identity_id", cfg.get("identity_id"))
-    tpl["duration"] = e.get("duration") or 8 * 3600
-    tpl["start_time"] = parse_utc(e["started_at"]).astimezone().strftime("%H:%M")
-    cfg["template"] = tpl
-    save_config(cfg)
-    print("Template saved:")
-    for k, v in tpl.items():
-        print(f"  {k}: {v}")
-    absent = [k for k in ("project_id", "service_id", "billable") if k not in tpl]
-    if absent:
-        print("Warning: FreshBooks did not return: " + ", ".join(absent)
-              + ". Uploaded entries will lack these.")
-
-
 def month_last(month):
     first = date.fromisoformat(month + "-01")
     return (first.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
-
-
-def missing_days(month, days, upto):
-    """Weekdays of the month, up to `upto`, with nothing logged."""
-    out, d = [], date.fromisoformat(month + "-01")
-    end = min(upto, month_last(month))
-    while d <= end:
-        if d.weekday() < 5 and not (d in days and days[d]["notes"]):
-            out.append(d)
-        d += timedelta(days=1)
-    return out
 
 
 def build_plan(cfg, month, force=False):
     """-> (days, plan, skipped). plan is [(date, request body)]."""
     tpl = cfg.get("template")
     if not tpl:
-        sys.exit("No template. Run: fb_time.py template <a day that has an entry>")
+        raise ValueError("No template yet. Choose one in Setup.")
     days = read_log(month)
     hh, mm = (int(x) for x in tpl.get("start_time", "09:00").split(":"))
     plan, skipped = [], []
@@ -529,119 +268,6 @@ def execute_plan(cfg, month, days, plan, report=lambda d, entry_id: None):
     return done
 
 
-def cmd_push(args):
-    cfg = load_config(require_login=True)
-    month = month_arg(args.month)
-    days, plan, skipped = build_plan(cfg, month, args.force)
-    for d in skipped:
-        print(f"{d} ({d:%a}): FreshBooks already has entries, skipping "
-              "(use --force to upload anyway)")
-    if not plan:
-        print(f"Nothing to upload for {month}.")
-        return
-    total = sum(b["duration"] for _, b in plan)
-    print(f"Will upload {len(plan)} day(s), {fmt_hours(total)} total:")
-    for d, body in plan:
-        print(f"  {d} ({d:%a})  {fmt(body)}")
-    if args.dry_run:
-        return
-    if not args.yes and input("Upload them? [y/N] ").strip().lower() != "y":
-        print("Cancelled.")
-        return
-    execute_plan(cfg, month, days, plan,
-                 lambda d, i: print(f"  uploaded {d}  #{i}"))
-
-
-# ---------- reminder ----------
-
-LABEL = "com.fbtime.reminder"
-PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
-
-
-def pending_lines():
-    """Human-readable list of what still needs doing; empty if nothing."""
-    today = date.today()
-    month = today.strftime("%Y-%m")
-    lines = []
-
-    def day_list(ds):
-        return ", ".join(f"{d.day} ({d:%a})" for d in ds)
-
-    days = read_log(month)
-    miss = missing_days(month, days, today)
-    if miss:
-        lines.append(f"{today:%B}: {len(miss)} weekday(s) not logged: {day_list(miss)}")
-    unsent = [d for d in days if days[d]["notes"] and not days[d]["id"]]
-    remaining_weekdays = [d for d in missing_days(month, {}, month_last(month))
-                          if d > today]
-    if unsent and not remaining_weekdays:
-        lines.append(f"{today:%B}: month is ending, {len(unsent)} day(s) "
-                     "ready to upload to FreshBooks")
-
-    prev = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    if os.path.exists(log_path(prev)):
-        pdays = read_log(prev)
-        pname = date.fromisoformat(prev + "-01").strftime("%B")
-        pmiss = missing_days(prev, pdays, month_last(prev))
-        if pmiss:
-            lines.append(f"{pname}: {len(pmiss)} weekday(s) not logged: {day_list(pmiss)}")
-        punsent = [d for d in pdays if pdays[d]["notes"] and not pdays[d]["id"]]
-        if punsent:
-            lines.append(f"{pname}: {len(punsent)} day(s) not uploaded to FreshBooks")
-    return lines
-
-
-def cmd_status(_args):
-    lines = pending_lines()
-    print("\n".join(lines) if lines else "All caught up.")
-
-
-def cmd_remind(_args):
-    lines = pending_lines()
-    if not lines:
-        return
-    r = subprocess.run(
-        ["osascript",
-         "-e", "on run argv",
-         "-e", 'display dialog (item 1 of argv) with title "Time log" '
-               'buttons {"Later", "Log now"} default button "Log now" '
-               "giving up after 300",
-         "-e", "end run", "\n\n".join(lines)],
-        capture_output=True, text=True)
-    if "button returned:Log now" in r.stdout:
-        subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "web"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, start_new_session=True)
-
-
-def cmd_reminder(args):
-    domain = f"gui/{os.getuid()}"
-    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"],
-                   capture_output=True)
-    if args.action == "uninstall":
-        if os.path.exists(PLIST):
-            os.remove(PLIST)
-        print("Reminder removed.")
-        return
-    hh, mm = (int(x) for x in args.at.split(":"))
-    os.makedirs(os.path.dirname(PLIST), exist_ok=True)
-    with open(PLIST, "wb") as f:
-        plistlib.dump({
-            "Label": LABEL,
-            "ProgramArguments": [sys.executable, os.path.abspath(__file__), "remind"],
-            "StartCalendarInterval": [{"Weekday": wd, "Hour": hh, "Minute": mm}
-                                      for wd in range(1, 6)],
-        }, f)
-    r = subprocess.run(["launchctl", "bootstrap", domain, PLIST],
-                       capture_output=True, text=True)
-    if r.returncode:
-        sys.exit(f"launchctl failed: {r.stderr.strip()}")
-    print(f"Reminder installed: weekdays at {hh:02d}:{mm:02d}, only when "
-          "something is missing.")
-
-
-# ---------- local web page ----------
 
 def month_payload(cfg, month):
     days = read_log(month)
@@ -689,7 +315,7 @@ def save_day(cfg, data):
 def web_push(cfg, data):
     month = month_arg(data.get("month"))
     if not (cfg.get("refresh_token") and cfg.get("business_id")):
-        raise ValueError("Not logged in. Run `fb_time.py login` in a terminal.")
+        raise ValueError("Not connected to FreshBooks. Open Setup.")
     days, plan, skipped = build_plan(cfg, month)
     out = {
         "plan": [{"date": d.isoformat(), "hours": fmt_hours(b["duration"]),
@@ -794,28 +420,7 @@ WEB_ACTIONS = {"/api/app": web_app, "/api/login": web_login,
                "/api/business": web_business, "/api/template": web_template,
                "/api/push": web_push}
 
-APP_PATH = os.path.expanduser("~/Applications/Time Log.app")
-
-
-def cmd_app(args):
-    """Create (or remove) a double-clickable launcher in ~/Applications."""
-    if os.path.exists(APP_PATH):
-        shutil.rmtree(APP_PATH)
-    if args.action == "uninstall":
-        print("App removed.")
-        return
-    shell = (f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(__file__))} "
-             "web > /dev/null 2>&1 &")
-    script = 'do shell script "%s"' % shell.replace("\\", "\\\\").replace('"', '\\"')
-    os.makedirs(os.path.dirname(APP_PATH), exist_ok=True)
-    r = subprocess.run(["osacompile", "-o", APP_PATH, "-e", script],
-                       capture_output=True, text=True)
-    if r.returncode:
-        sys.exit(f"osacompile failed: {r.stderr.strip()}")
-    print(f"Created {APP_PATH}")
-
-
-def cmd_web(args):
+def serve(args):
     from http.server import BaseHTTPRequestHandler, HTTPServer
     # Kept across restarts so an open tab keeps working.
     cfg0 = load_config()
@@ -823,8 +428,6 @@ def cmd_web(args):
         cfg0["web_token"] = secrets.token_urlsafe(24)
         save_config(cfg0)
     token = cfg0["web_token"]
-    url = f"http://127.0.0.1:{args.port}/"
-    last_hit = [time.time()]
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -841,7 +444,6 @@ def cmd_web(args):
             self.wfile.write(body)
 
         def handle_any(self):
-            last_hit[0] = time.time()
             # Only this machine's browser, only this page: blocks other
             # websites from reaching the local server.
             if self.headers.get("Host") not in (f"127.0.0.1:{args.port}",
@@ -869,7 +471,7 @@ def cmd_web(args):
                 if self.command == "POST" and parsed.path in WEB_ACTIONS:
                     return self.send(200, WEB_ACTIONS[parsed.path](cfg, data))
                 return self.send(404, {"error": "not found"})
-            except (ApiError, ValueError, KeyError, SystemExit) as e:
+            except (ApiError, ValueError, KeyError) as e:
                 return self.send(400, {"error": str(e)})
 
         do_GET = do_POST = handle_any
@@ -877,16 +479,9 @@ def cmd_web(args):
     try:
         server = HTTPServer(("127.0.0.1", args.port), Handler)
     except OSError:
-        # Already running: just bring the page up.
-        webbrowser.open(url)
-        return
-    if not args.no_open:
-        webbrowser.open(url)
-    print(f"Time log at {url}  (Ctrl+C to stop)")
-    server.timeout = 5
+        return   # already running
     try:
-        while not args.idle_exit or time.time() - last_hit[0] < args.idle_exit:
-            server.handle_request()
+        server.serve_forever()
     except KeyboardInterrupt:
         pass
 
@@ -1211,59 +806,34 @@ load();
 """
 
 
+
+def is_running(port):
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawTextHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("login").set_defaults(fn=cmd_login)
-    s = sub.add_parser("list")
-    s.add_argument("day")
-    s.set_defaults(fn=cmd_list)
-    s = sub.add_parser("copy")
-    s.add_argument("source")
-    s.add_argument("targets", nargs="+")
-    s.add_argument("--note")
-    s.add_argument("--weekends", action="store_true")
-    s.add_argument("--force", action="store_true")
-    s.add_argument("--dry-run", action="store_true")
-    s.add_argument("--yes", action="store_true")
-    s.set_defaults(fn=cmd_copy)
-    s = sub.add_parser("log")
-    s.add_argument("text", nargs="+")
-    s.add_argument("-d", "--day")
-    s.add_argument("-t", "--hours")
-    s.set_defaults(fn=cmd_log)
-    s = sub.add_parser("show")
-    s.add_argument("month", nargs="?")
-    s.set_defaults(fn=cmd_show)
-    s = sub.add_parser("template")
-    s.add_argument("day")
-    s.set_defaults(fn=cmd_template)
-    s = sub.add_parser("push")
-    s.add_argument("month", nargs="?")
-    s.add_argument("--force", action="store_true")
-    s.add_argument("--dry-run", action="store_true")
-    s.add_argument("--yes", action="store_true")
-    s.set_defaults(fn=cmd_push)
-    sub.add_parser("status").set_defaults(fn=cmd_status)
-    sub.add_parser("remind").set_defaults(fn=cmd_remind)
-    s = sub.add_parser("reminder")
-    s.add_argument("action", choices=("install", "uninstall"))
-    s.add_argument("--at", default="17:30")
-    s.set_defaults(fn=cmd_reminder)
-    s = sub.add_parser("app")
-    s.add_argument("action", choices=("install", "uninstall"))
-    s.set_defaults(fn=cmd_app)
-    s = sub.add_parser("web")
-    s.add_argument("--port", type=int, default=8765)
-    s.add_argument("--no-open", action="store_true")
-    s.add_argument("--idle-exit", type=int, default=0)
-    s.set_defaults(fn=cmd_web)
+    p = argparse.ArgumentParser(description="Open the Time Log page.")
+    p.add_argument("--port", type=int, default=8765, help=argparse.SUPPRESS)
+    p.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
-    try:
-        args.fn(args)
-    except ApiError as e:
-        sys.exit(f"FreshBooks API error: {e}")
+    if args.serve:
+        return serve(args)
+    # Start the server in the background if needed, then open the page.
+    if not is_running(args.port):
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--serve",
+             "--port", str(args.port)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(50):
+            if is_running(args.port):
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit("Time Log could not start.")
+    webbrowser.open(f"http://127.0.0.1:{args.port}/")
 
 
 if __name__ == "__main__":
