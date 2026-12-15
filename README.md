@@ -12,13 +12,13 @@ small local server in the background, if it is not already running, and opens
 the page at `http://127.0.0.1:8765/`. Everything else happens in the page.
 
 The app is a tiny launcher that runs `freshfreaks.py` from this folder. To
-create it again (new Mac, or after moving this folder), run this once from
-this folder:
+create it again (new Mac, or after moving this folder):
 
 ```
-osacompile -o ~/Applications/FreshFreaks.app \
-  -e "do shell script \"'$(command -v python3)' '$PWD/freshfreaks.py' > /dev/null 2>&1 &\""
+./make-app.sh
 ```
+
+The icon is `icon.svg`; `icon.icns` is the same image in the format macOS needs.
 
 ## First-time setup (in the page's Setup panel)
 

@@ -31,6 +31,7 @@ SCOPES = "user:profile:read user:time_entries:read user:time_entries:write"
 CONFIG_DIR = os.path.expanduser("~/.config/freshfreaks")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 LOG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "log")
+ICON_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icon.svg")
 TEMPLATE_FIELDS = ("client_id", "project_id", "service_id", "task_id",
                    "billable", "internal", "identity_id")
 DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(skip|\d+(?:[:.]\d+)?))?(?:\s+#(\d+))?\s*$")
@@ -462,6 +463,12 @@ def serve(args):
             if self.command == "GET" and parsed.path == "/":
                 page = PAGE.replace("__TOKEN__", token)
                 return self.send(200, page.encode(), "text/html; charset=utf-8")
+            if self.command == "GET" and parsed.path == "/icon.svg":
+                try:
+                    with open(ICON_FILE, "rb") as f:
+                        return self.send(200, f.read(), "image/svg+xml")
+                except OSError:
+                    return self.send(404, {"error": "not found"})
             if not parsed.path.startswith("/api/"):
                 return self.send(404, {"error": "not found"})
             if not secrets.compare_digest(self.headers.get("X-Token") or "", token):
@@ -501,6 +508,7 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FreshFreaks</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
 <style>
   :root {
     --bg: #f6f6f4; --card: #fff; --text: #1d1d1f; --muted: #6e6e73;
