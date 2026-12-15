@@ -33,7 +33,7 @@ CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 LOG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "log")
 TEMPLATE_FIELDS = ("client_id", "project_id", "service_id", "task_id",
                    "billable", "internal", "identity_id")
-DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(\d+(?:[:.]\d+)?))?(?:\s+#(\d+))?\s*$")
+DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(skip|\d+(?:[:.]\d+)?))?(?:\s+#(\d+))?\s*$")
 
 
 
@@ -178,7 +178,10 @@ def log_path(month):
 
 
 def read_log(month):
-    """-> {date: {"secs": int|None, "id": str|None, "notes": [str]}}"""
+    """-> {date: {"secs": int, "id": str|None, "notes": [str], "skip": bool}}
+
+    A "skip" day is a day off (holiday, nothing to bill): never uploaded and
+    not counted as missing. Its header line reads `YYYY-MM-DD  skip`."""
     days, cur = {}, None
     try:
         with open(log_path(month)) as f:
@@ -191,9 +194,11 @@ def read_log(month):
             d = date.fromisoformat(m.group(1))
             if d in days:
                 raise ValueError(f"{log_path(month)}:{n}: {d} appears twice")
-            cur = days[d] = {"secs": parse_hours(m.group(2)) if m.group(2)
+            skip = m.group(2) == "skip"
+            cur = days[d] = {"secs": parse_hours(m.group(2))
+                             if m.group(2) and not skip
                              else default_secs(load_config()),
-                             "id": m.group(3), "notes": []}
+                             "id": m.group(3), "notes": [], "skip": skip}
         elif line.strip():
             if cur is None:
                 raise ValueError(
@@ -207,6 +212,9 @@ def write_log(month, days):
     out = []
     for d in sorted(days):
         e = days[d]
+        if e.get("skip"):
+            out += [f"{d}  skip", ""]
+            continue
         head = f"{d}  {fmt_hours(e['secs'])}"
         if e["id"]:
             head += f"  #{e['id']}"
@@ -238,7 +246,7 @@ def build_plan(cfg, month, force=False):
     plan, skipped = [], []
     for d in sorted(days):
         e = days[d]
-        if e["id"] or not e["notes"]:
+        if e["id"] or e.get("skip") or not e["notes"]:
             continue
         if not force and entries_for_day(cfg, d):
             skipped.append(d)
@@ -276,9 +284,10 @@ def month_payload(cfg, month):
         rows.append({
             "date": d.isoformat(), "day": d.day, "dow": d.strftime("%a"),
             "weekend": d.weekday() >= 5, "future": d > today, "today": d == today,
-            "hours": fmt_hours(e["secs"]) if e else "",
+            "hours": fmt_hours(e["secs"]) if e and not e.get("skip") else "",
             "notes": "\n".join(e["notes"]) if e else "",
             "id": e["id"] if e else None,
+            "skipped": bool(e and e.get("skip")),
         })
         d += timedelta(days=1)
     return {
@@ -301,9 +310,12 @@ def save_day(cfg, data):
     notes = [ln.rstrip() for ln in str(data.get("notes", "")).splitlines()
              if ln.strip()]
     hours = str(data.get("hours", "")).strip()
-    if notes:
+    if data.get("skip"):
+        days[d] = {"secs": default_secs(cfg), "id": None, "notes": [],
+                   "skip": True}
+    elif notes:
         days[d] = {"secs": parse_hours(hours) if hours else default_secs(cfg),
-                   "id": None, "notes": notes}
+                   "id": None, "notes": notes, "skip": False}
     else:
         days.pop(d, None)
     write_log(month, days)
@@ -535,8 +547,8 @@ PAGE = r"""<!doctype html>
   }
   .day.missing { border-left-color: var(--warn); background: var(--warn-bg); }
   .day.today { border-color: var(--accent); border-left-color: var(--accent); }
-  .day.weekend, .day.future { opacity: .55; }
-  .day.weekend:focus-within, .day.future:focus-within { opacity: 1; }
+  .day.weekend, .day.future, .day.skipped { opacity: .55; }
+  .day.weekend:focus-within, .day.future:focus-within, .day.skipped:hover { opacity: 1; }
   .when { padding-top: 6px; white-space: nowrap; }
   .when .dow { color: var(--muted); margin-left: 4px; font-size: 13px; }
   input, textarea {
@@ -614,7 +626,7 @@ function showMsg(content, isError) {
 }
 const hideMsg = () => { $("msg").hidden = true; };
 
-function isMissing(d) { return !d.weekend && !d.future && !d.notes.trim(); }
+function isMissing(d) { return !d.weekend && !d.future && !d.skipped && !d.notes.trim(); }
 
 function toMinutes(h) {
   if (!h) return 0;
@@ -626,10 +638,12 @@ function renderSummary() {
   const logged = state.days.filter(d => d.notes.trim());
   const missing = state.days.filter(isMissing).length;
   const waiting = logged.filter(d => !d.id).length;
+  const off = state.days.filter(d => d.skipped).length;
   const mins = logged.reduce((t, d) => t + toMinutes(d.hours || state.default_hours), 0);
   const s = $("summary");
   s.replaceChildren(
     `${logged.length} day(s) logged, ${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, "0")} hours. `,
+    off ? `${off} day(s) off. ` : "",
     missing ? el("b", {className: "missing", textContent: `${missing} weekday(s) missing. `}) : "",
     waiting ? `${waiting} not uploaded yet.` : (logged.length ? "Everything uploaded." : ""));
   const up = $("upload");
@@ -648,22 +662,45 @@ function renderRow(d) {
 
   function paint() {
     row.className = "day" + (d.weekend ? " weekend" : "") + (d.future ? " future" : "")
-      + (d.today ? " today" : "") + (isMissing(d) ? " missing" : "");
+      + (d.today ? " today" : "") + (isMissing(d) ? " missing" : "")
+      + (d.skipped ? " skipped" : "");
+    notes.placeholder = d.skipped ? "Day off" : "What did you do?";
     notes.rows = Math.max(1, notes.value.split("\n").length);
-    hours.disabled = notes.disabled = !!d.id;
+    hours.disabled = notes.disabled = !!d.id || d.skipped;
     st.className = "state" + (d.id ? " uploaded" : isMissing(d) ? " missing" : "");
     st.replaceChildren();
     if (d.id) st.textContent = "Uploaded";
-    else if (d.notes.trim()) st.textContent = "Saved";
-    else if (isMissing(d)) {
-      st.append("Missing");
-      const prev = [...state.days].reverse().find(p => p.date < d.date && p.notes.trim());
-      if (prev) {
-        st.append(el("br"), el("button", {className: "link", textContent: "Copy previous",
-          title: `Copy from ${prev.date}`,
-          onclick: () => { notes.value = prev.notes; hours.value = prev.hours; save(); }}));
-      }
+    else if (d.skipped) {
+      st.append("Day off", el("br"), el("button", {className: "link", textContent: "Undo",
+        onclick: () => setSkip(false)}));
     }
+    else if (d.notes.trim()) st.textContent = "Saved";
+    else if (!d.weekend) {
+      if (isMissing(d)) {
+        st.append("Missing", el("br"));
+        const prev = [...state.days].reverse().find(p => p.date < d.date && p.notes.trim());
+        if (prev) {
+          st.append(el("button", {className: "link", textContent: "Copy previous",
+            title: `Copy from ${prev.date}`,
+            onclick: () => { notes.value = prev.notes; hours.value = prev.hours; save(); }}),
+            el("br"));
+        }
+      }
+      st.append(el("button", {className: "link", textContent: "Day off",
+        title: "Holiday or nothing to bill: not counted as missing, never uploaded",
+        onclick: () => setSkip(true)}));
+    }
+  }
+
+  async function setSkip(on) {
+    try {
+      await call("POST", "/api/day", {date: d.date, skip: on, hours: "", notes: ""});
+      d.skipped = on; d.notes = ""; d.hours = "";
+      notes.value = ""; hours.value = "";
+      hideMsg();
+    } catch (e) { showMsg(`${d.date}: ${e.message}`, true); }
+    paint();
+    renderSummary();
   }
 
   async function save() {

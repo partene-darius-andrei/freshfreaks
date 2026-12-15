@@ -37,6 +37,8 @@ osacompile -o ~/Applications/FreshFreaks.app \
 - Type into a day's row; it saves when you leave the field.
 - Weekdays with nothing logged are highlighted. "Copy previous" fills an empty
   day from the last logged one.
+- "Day off" marks a holiday or a day with nothing to bill: it stops counting
+  as missing and is never uploaded. "Undo" reverses it.
 - "Upload to FreshBooks" shows what it will send, then creates one time entry
   per day. Uploaded days are marked and never sent twice; days that already
   have entries in FreshBooks are skipped.
