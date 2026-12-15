@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Time Log: log daily activities in a local web page and upload them to
-FreshBooks as time entries.
+"""FreshBooks time log: log daily activities in a local web page and upload
+them to FreshBooks as time entries.
 
-Run it to open the page:
-
-    freshbooks
-
-Everything else (connecting to FreshBooks, filling in days, uploading the
-month) happens in the page. Python 3.9+, standard library only.
+Opened by the FreshBooks app in ~/Applications (see README), which runs this
+file: it starts the local server in the background if needed and opens the
+page. Everything else happens in the page. Python 3.9+, standard library only.
 
 Data: log/YYYY-MM.txt next to this file (plain text, one block per day).
 Credentials: ~/.config/freshbooks-time/config.json, readable only by you.
@@ -491,7 +488,7 @@ PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Time log</title>
+<title>FreshBooks</title>
 <style>
   :root {
     --bg: #f6f6f4; --card: #fff; --text: #1d1d1f; --muted: #6e6e73;
@@ -596,7 +593,7 @@ async function call(method, path, body) {
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
-    throw new Error("Time Log is not running. Open it again, then reload this page.");
+    throw new Error("The FreshBooks app is not running. Open it again, then reload this page.");
   }
   const data = await r.json();
   if (!r.ok) throw new Error(data.error || "Request failed");
@@ -814,7 +811,7 @@ def is_running(port):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Open the Time Log page.")
+    p = argparse.ArgumentParser(description="Open the FreshBooks time log page.")
     p.add_argument("--port", type=int, default=8765, help=argparse.SUPPRESS)
     p.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
@@ -832,7 +829,7 @@ def main():
                 break
             time.sleep(0.1)
         else:
-            sys.exit("Time Log could not start.")
+            sys.exit("The FreshBooks time log could not start.")
     webbrowser.open(f"http://127.0.0.1:{args.port}/")
 
 
