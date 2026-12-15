@@ -8,30 +8,33 @@ everything else runs anywhere.
 
 ## Setup (once)
 
-1. In FreshBooks, open the developer page (`https://my.freshbooks.com/#/developer`)
+1. Create the app launcher, then open **Time Log** from `~/Applications`
+   (Spotlight finds it; drag it to the Dock if you like):
+
+   ```
+   python3 fb_time.py app install
+   ```
+
+   It opens the page at `http://127.0.0.1:8765/`. The launcher points at this
+   folder, so run the command again if you move the folder.
+2. In FreshBooks, open the developer page (`https://my.freshbooks.com/#/developer`)
    and create an app with the scopes `user:profile:read`, `user:time_entries:read`
-   and `user:time_entries:write`. Give it an https redirect URI, for example
+   and `user:time_entries:write`, and an https redirect URI, for example
    `https://localhost/callback`.
-2. Log in. Paste the app's client ID, secret and redirect URI, open the printed
-   link, approve, and paste back the address you are redirected to (the page
-   itself will not load; only the code in the address matters).
+3. In the page's **Setup** panel: enter the client ID, secret and redirect URI,
+   approve access in the tab that opens, and paste back the address it lands on
+   (that page will not load; only the code in the address matters).
+4. Still in Setup, pick a day that already has a time entry in FreshBooks with
+   the right project, service, hours and billable flag. Every upload copies
+   those settings.
 
-   ```
-   python3 fb_time.py login
-   ```
-3. Create one time entry by hand in FreshBooks with the right project, service,
-   hours and billable flag, then use it as the template for every upload:
-
-   ```
-   python3 fb_time.py template 2026-12-02
-   ```
-4. Optional: a short alias in `~/.zshrc`.
-
-   ```
-   alias fb='python3 /path/to/fb_time.py'
-   ```
+The same steps exist as terminal commands (`login`, `template <date>`), and
+`alias fb='python3 /path/to/fb_time.py'` in `~/.zshrc` gives the short name
+used below.
 
 ## Daily
+
+Type into the page, or use the terminal:
 
 ```
 fb log "suggested improved public API"
@@ -46,7 +49,7 @@ Each call adds a bullet to that day. Entries live in plain text files,
 ## Missed days
 
 ```
-fb web                      # the month at a glance; missing weekdays highlighted
+fb web                      # same page the Time Log app opens
 fb status                   # what is missing or not uploaded
 fb reminder install         # macOS: popup on weekdays at 17:30 if days are missing
 fb reminder install --at 18:00

@@ -15,6 +15,8 @@ Daily:
 Catching up on missed days:
   fb_time.py web                      local page: the month at a glance, missing
                                       weekdays highlighted, fill in and upload
+  fb_time.py app install              put "Time Log" in ~/Applications: double-click
+                                      to open the page, no terminal needed
   fb_time.py status                   what is missing or not uploaded
   fb_time.py reminder install [--at 17:30]
                                       macOS: weekday popup when days are missing
@@ -39,6 +41,8 @@ import os
 import plistlib
 import re
 import secrets
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -606,7 +610,7 @@ def cmd_remind(_args):
         capture_output=True, text=True)
     if "button returned:Log now" in r.stdout:
         subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "web", "--idle-exit", "1800"],
+            [sys.executable, os.path.abspath(__file__), "web"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -661,6 +665,7 @@ def month_payload(cfg, month):
         "default_hours": fmt_hours(default_secs(cfg)),
         "logged_in": bool(cfg.get("refresh_token") and cfg.get("business_id")),
         "has_template": bool(cfg.get("template")),
+        "setup": setup_state(cfg),
     }
 
 
@@ -698,9 +703,126 @@ def web_push(cfg, data):
     return out
 
 
+def setup_state(cfg):
+    tpl = cfg.get("template")
+    return {
+        "client_id": cfg.get("client_id", ""),
+        "redirect_uri": cfg.get("redirect_uri", ""),
+        "has_secret": bool(cfg.get("client_secret")),
+        "connected": bool(cfg.get("refresh_token") and cfg.get("business_id")),
+        "business": cfg.get("business_name", ""),
+        "template": {
+            "hours": fmt_hours(tpl.get("duration", 8 * 3600)),
+            "billable": tpl.get("billable"),
+            "project_id": tpl.get("project_id"),
+            "service_id": tpl.get("service_id"),
+        } if tpl else None,
+    }
+
+
+def web_app(cfg, data):
+    """Save the FreshBooks app details; return the approval link."""
+    for key in ("client_id", "client_secret", "redirect_uri"):
+        val = str(data.get(key, "")).strip()
+        if val:
+            cfg[key] = val
+        elif not cfg.get(key):
+            raise ValueError(f"{key.replace('_', ' ').capitalize()} is required.")
+    if not cfg["redirect_uri"].startswith("https://"):
+        raise ValueError("FreshBooks requires an https redirect URI.")
+    save_config(cfg)
+    return {"auth_url": AUTH_URL + "?" + urllib.parse.urlencode({
+        "response_type": "code", "client_id": cfg["client_id"],
+        "redirect_uri": cfg["redirect_uri"], "scope": SCOPES})}
+
+
+def web_login(cfg, data):
+    pasted = str(data.get("pasted", "")).strip()
+    if not pasted:
+        raise ValueError("Paste the address you were redirected to.")
+    code = pasted
+    if "code=" in pasted:
+        code = urllib.parse.parse_qs(urllib.parse.urlparse(pasted).query)["code"][0]
+    tok = http("POST", TOKEN_URL, {
+        "grant_type": "authorization_code",
+        "client_id": cfg["client_id"],
+        "client_secret": cfg["client_secret"],
+        "code": code,
+        "redirect_uri": cfg["redirect_uri"],
+    })
+    store_tokens(cfg, tok)
+    me = api(cfg, "GET", "/auth/api/v1/users/me")["response"]
+    cfg["identity_id"] = me.get("id")
+    businesses = [{"id": m["business"]["id"], "name": m["business"]["name"]}
+                  for m in me.get("business_memberships", [])]
+    if not businesses:
+        raise ValueError("No businesses found on this account.")
+    if len(businesses) == 1:
+        cfg["business_id"] = businesses[0]["id"]
+        cfg["business_name"] = businesses[0]["name"]
+    save_config(cfg)
+    return {"businesses": businesses, "connected": len(businesses) == 1}
+
+
+def web_business(cfg, data):
+    cfg["business_id"] = int(data["id"])
+    cfg["business_name"] = str(data.get("name", ""))
+    save_config(cfg)
+    return {"ok": True}
+
+
+def web_template(cfg, data):
+    if not (cfg.get("refresh_token") and cfg.get("business_id")):
+        raise ValueError("Connect to FreshBooks first.")
+    if not data.get("date"):
+        raise ValueError("Pick a day.")
+    d = date.fromisoformat(data["date"])
+    entries = entries_for_day(cfg, d)
+    if not entries:
+        raise ValueError(f"No time entries in FreshBooks on {d}.")
+    e = entries[0]
+    tpl = {k: e[k] for k in TEMPLATE_FIELDS if e.get(k) is not None}
+    tpl.setdefault("identity_id", cfg.get("identity_id"))
+    tpl["duration"] = e.get("duration") or 8 * 3600
+    tpl["start_time"] = parse_utc(e["started_at"]).astimezone().strftime("%H:%M")
+    cfg["template"] = tpl
+    save_config(cfg)
+    return {"ok": True, "entries_that_day": len(entries)}
+
+
+WEB_ACTIONS = {"/api/app": web_app, "/api/login": web_login,
+               "/api/business": web_business, "/api/template": web_template,
+               "/api/push": web_push}
+
+APP_PATH = os.path.expanduser("~/Applications/Time Log.app")
+
+
+def cmd_app(args):
+    """Create (or remove) a double-clickable launcher in ~/Applications."""
+    if os.path.exists(APP_PATH):
+        shutil.rmtree(APP_PATH)
+    if args.action == "uninstall":
+        print("App removed.")
+        return
+    shell = (f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(__file__))} "
+             "web > /dev/null 2>&1 &")
+    script = 'do shell script "%s"' % shell.replace("\\", "\\\\").replace('"', '\\"')
+    os.makedirs(os.path.dirname(APP_PATH), exist_ok=True)
+    r = subprocess.run(["osacompile", "-o", APP_PATH, "-e", script],
+                       capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"osacompile failed: {r.stderr.strip()}")
+    print(f"Created {APP_PATH}")
+
+
 def cmd_web(args):
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    token = secrets.token_urlsafe(24)
+    # Kept across restarts so an open tab keeps working.
+    cfg0 = load_config()
+    if not cfg0.get("web_token"):
+        cfg0["web_token"] = secrets.token_urlsafe(24)
+        save_config(cfg0)
+    token = cfg0["web_token"]
     url = f"http://127.0.0.1:{args.port}/"
     last_hit = [time.time()]
 
@@ -731,7 +853,7 @@ def cmd_web(args):
                 return self.send(200, page.encode(), "text/html; charset=utf-8")
             if not parsed.path.startswith("/api/"):
                 return self.send(404, {"error": "not found"})
-            if self.headers.get("X-Token") != token:
+            if not secrets.compare_digest(self.headers.get("X-Token") or "", token):
                 return self.send(403, {"error": "bad token"})
             try:
                 cfg = load_config()
@@ -744,8 +866,8 @@ def cmd_web(args):
                 if self.command == "POST" and parsed.path == "/api/day":
                     save_day(cfg, data)
                     return self.send(200, {"ok": True})
-                if self.command == "POST" and parsed.path == "/api/push":
-                    return self.send(200, web_push(cfg, data))
+                if self.command == "POST" and parsed.path in WEB_ACTIONS:
+                    return self.send(200, WEB_ACTIONS[parsed.path](cfg, data))
                 return self.send(404, {"error": "not found"})
             except (ApiError, ValueError, KeyError, SystemExit) as e:
                 return self.send(400, {"error": str(e)})
@@ -835,6 +957,15 @@ PAGE = r"""<!doctype html>
   .state { padding-top: 6px; font-size: 13px; color: var(--muted); text-align: right; }
   .state.missing { color: var(--warn); font-weight: 600; }
   .state.uploaded { color: var(--ok); }
+  #setup { margin: 0 0 16px; padding: 14px 16px; border-radius: 10px;
+           background: var(--card); border: 1px solid var(--line); }
+  #setup h2 { font-size: 17px; margin: 0 0 4px; }
+  #setup h3 { font-size: 14px; margin: 16px 0 4px; }
+  #setup .fields { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0 8px; }
+  #setup .fields input { flex: 1 1 200px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 4px 0; }
+  .hint.error { color: var(--warn); }
+  .hint.ok { color: var(--ok); }
   @media (max-width: 560px) {
     .day { grid-template-columns: 70px 60px 1fr; }
     .state { grid-column: 1 / -1; text-align: left; padding-top: 0; }
@@ -848,9 +979,11 @@ PAGE = r"""<!doctype html>
     <h1 id="title"></h1>
     <button id="next" aria-label="Next month">&rarr;</button>
     <span class="spacer"></span>
+    <button id="setupBtn">Setup</button>
     <button id="upload" class="primary">Upload to FreshBooks</button>
   </header>
   <p id="summary"></p>
+  <div id="setup" hidden></div>
   <div id="msg" hidden></div>
   <div id="days"></div>
 </main>
@@ -860,11 +993,16 @@ let state = null;
 const $ = id => document.getElementById(id);
 
 async function call(method, path, body) {
-  const r = await fetch(path, {
-    method,
-    headers: {"X-Token": TOKEN, "Content-Type": "application/json"},
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  let r;
+  try {
+    r = await fetch(path, {
+      method,
+      headers: {"X-Token": TOKEN, "Content-Type": "application/json"},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) {
+    throw new Error("Time Log is not running. Open it again, then reload this page.");
+  }
   const data = await r.json();
   if (!r.ok) throw new Error(data.error || "Request failed");
   return data;
@@ -904,8 +1042,8 @@ function renderSummary() {
     waiting ? `${waiting} not uploaded yet.` : (logged.length ? "Everything uploaded." : ""));
   const up = $("upload");
   up.disabled = !waiting || !state.logged_in || !state.has_template;
-  up.title = !state.logged_in ? "Run `fb_time.py login` in a terminal first"
-    : !state.has_template ? "Run `fb_time.py template <date>` in a terminal first" : "";
+  up.title = !state.logged_in ? "Connect to FreshBooks in Setup first"
+    : !state.has_template ? "Choose a template in Setup first" : "";
 }
 
 function renderRow(d) {
@@ -959,22 +1097,83 @@ function renderRow(d) {
   return row;
 }
 
-async function load(month) {
+function renderSetup() {
+  const s = state.setup;
+  const cid = el("input", {value: s.client_id, placeholder: "Client ID", ariaLabel: "Client ID"});
+  const sec = el("input", {type: "password", ariaLabel: "Client secret",
+    placeholder: s.has_secret ? "Client secret (saved)" : "Client secret"});
+  const red = el("input", {value: s.redirect_uri || "https://localhost/callback",
+    placeholder: "Redirect URI", ariaLabel: "Redirect URI"});
+  const pasted = el("input", {placeholder: "Paste the address you were redirected to",
+    ariaLabel: "Redirected address"});
+  const tday = el("input", {type: "date", ariaLabel: "Template day"});
+  const note = el("p", {className: "hint"});
+  const run = async fn => {
+    note.className = "hint"; note.textContent = "Working…";
+    try { await fn(); } catch (e) { note.textContent = e.message; note.className = "hint error"; }
+  };
+  const t = s.template;
+  $("setup").replaceChildren(
+    el("h2", {textContent: "Setup"}),
+    el("h3", {textContent: "1. FreshBooks app"}),
+    el("p", {className: "hint", textContent: "In FreshBooks, open my.freshbooks.com/#/developer and "
+      + "create an app with the scopes user:profile:read, user:time_entries:read and "
+      + "user:time_entries:write, and the redirect URI below."}),
+    el("div", {className: "fields"}, cid, sec, red),
+    el("button", {textContent: "Save and open FreshBooks", onclick: () => run(async () => {
+      const r = await call("POST", "/api/app",
+        {client_id: cid.value, client_secret: sec.value, redirect_uri: red.value});
+      window.open(r.auth_url, "_blank", "noopener");
+      note.textContent = "Approve access in the new tab. It then lands on a page that fails "
+        + "to load: copy its address and paste it in step 2.";
+    })}),
+    el("h3", {textContent: "2. Connect"}),
+    el("p", {className: "hint" + (s.connected ? " ok" : ""), textContent: s.connected
+      ? `Connected${s.business ? " to " + s.business : ""}.` : "Not connected yet."}),
+    el("div", {className: "fields"}, pasted),
+    el("button", {textContent: s.connected ? "Reconnect" : "Connect", onclick: () => run(async () => {
+      const r = await call("POST", "/api/login", {pasted: pasted.value});
+      if (r.connected) return load(state.month, true);
+      note.replaceChildren("Which business? ", ...r.businesses.map(b =>
+        el("button", {textContent: b.name, onclick: () => run(async () => {
+          await call("POST", "/api/business", b);
+          await load(state.month, true);
+        })})));
+    })}),
+    el("h3", {textContent: "3. Template"}),
+    el("p", {className: "hint" + (t ? " ok" : ""), textContent: t
+      ? `Every upload uses ${t.hours} hours, ${t.billable === false ? "not billable" : "billable"}, `
+        + `project ${t.project_id ?? "none"}, service ${t.service_id ?? "none"}.`
+      : "Pick a day that already has a time entry in FreshBooks with the right project, "
+        + "service and hours. Uploads copy those settings."}),
+    el("div", {className: "fields"}, tday),
+    el("button", {textContent: "Use this day's entry", onclick: () => run(async () => {
+      await call("POST", "/api/template", {date: tday.value});
+      await load(state.month, true);
+    })}),
+    note);
+}
+
+async function load(month, keepSetup) {
   try {
     state = await call("GET", "/api/month?m=" + (month || ""));
   } catch (e) { return showMsg(e.message, true); }
   $("title").textContent = state.title;
   $("days").replaceChildren(...state.days.map(renderRow));
   renderSummary();
+  renderSetup();
+  const needs = !state.logged_in || !state.has_template;
+  if (needs || !keepSetup) $("setup").hidden = !needs;
   const first = document.querySelector(".day.missing textarea");
-  if (first) first.focus();
+  if (first && $("setup").hidden) first.focus();
 }
+$("setupBtn").onclick = () => { $("setup").hidden = !$("setup").hidden; };
 
 function shift(n) {
   const [y, m] = state.month.split("-").map(Number);
   const d = new Date(y, m - 1 + n, 1);
   hideMsg();
-  load(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`);
+  load(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`, true);
 }
 $("prev").onclick = () => shift(-1);
 $("next").onclick = () => shift(1);
@@ -1052,6 +1251,9 @@ def main():
     s.add_argument("action", choices=("install", "uninstall"))
     s.add_argument("--at", default="17:30")
     s.set_defaults(fn=cmd_reminder)
+    s = sub.add_parser("app")
+    s.add_argument("action", choices=("install", "uninstall"))
+    s.set_defaults(fn=cmd_app)
     s = sub.add_parser("web")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--no-open", action="store_true")
