@@ -14,9 +14,12 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -175,7 +178,39 @@ def month_arg(text):
 
 
 def log_path(month):
+    if month in HELD:
+        return os.path.join(HELD_DIR, month + ".txt")
     return os.path.join(LOG_DIR, month + ".txt")
+
+
+# A test autofill moves the month's file out of the log folder while Codex
+# runs, so Codex cannot find the entries it is being compared against. The app
+# keeps reading and writing it at the held path meanwhile.
+HELD_DIR = os.path.join(CONFIG_DIR, "held")
+HELD = set()
+
+
+def hold_log(month):
+    src = os.path.join(LOG_DIR, month + ".txt")
+    if os.path.exists(src):
+        os.makedirs(HELD_DIR, mode=0o700, exist_ok=True)
+        os.replace(src, os.path.join(HELD_DIR, month + ".txt"))
+        HELD.add(month)
+
+
+def release_logs():
+    """Put every held file back. Also run at startup, in case the app was
+    stopped in the middle of a test."""
+    HELD.clear()
+    try:
+        names = os.listdir(HELD_DIR)
+    except FileNotFoundError:
+        return
+    os.makedirs(LOG_DIR, exist_ok=True)
+    for name in names:
+        dst = os.path.join(LOG_DIR, name)
+        if name.endswith(".txt") and not os.path.exists(dst):
+            os.replace(os.path.join(HELD_DIR, name), dst)
 
 
 def read_log(month):
@@ -342,6 +377,8 @@ def web_push(cfg, data):
 def setup_state(cfg):
     tpl = cfg.get("template")
     return {
+        "autofill_hint": cfg.get("autofill_hint", ""),
+        "has_codex": bool(find_codex()),
         "client_id": cfg.get("client_id", ""),
         "redirect_uri": cfg.get("redirect_uri", ""),
         "has_secret": bool(cfg.get("client_secret")),
@@ -426,9 +463,280 @@ def web_template(cfg, data):
     return {"ok": True, "entries_that_day": len(entries)}
 
 
+# ---------- autofill with Codex ----------
+
+# The launcher app starts Python with a bare PATH, so look in the usual places.
+TOOL_PATH = os.pathsep.join([
+    os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
+    os.environ.get("PATH", "")])
+CODEX_FALLBACK = ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/"
+                  "CodexCLI.app/Contents/MacOS/codex")
+CODEX_TIMEOUT = 20 * 60
+AUTOFILL_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["days"],
+    "properties": {"days": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["date", "lines"],
+        "properties": {"date": {"type": "string"},
+                       "lines": {"type": "array", "items": {"type": "string"}}},
+    }}},
+}
+# One Codex run at a time. The run happens on its own thread, so anything that
+# rewrites the log takes LOG_LOCK.
+AUTOFILL = {"running": False, "month": None, "test": False, "started": 0,
+            "result": None, "error": None}
+AUTOFILL_LOCK = threading.Lock()
+LOG_LOCK = threading.RLock()
+
+
+def find_codex():
+    found = shutil.which("codex", path=TOOL_PATH)
+    if not found and os.access(CODEX_FALLBACK, os.X_OK):
+        found = CODEX_FALLBACK
+    return found
+
+
+def past_weekdays(month):
+    d, end = date.fromisoformat(month + "-01"), min(month_last(month), date.today())
+    out = []
+    while d <= end:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def is_empty_day(days, d):
+    e = days.get(d)
+    return not e or not (e["notes"] or e.get("skip") or e["id"])
+
+
+def autofill_targets(month, test):
+    """Real run: weekdays with nothing logged. Test run: every weekday that is
+    not a day off, filled or not."""
+    days = read_log(month)
+    if test:
+        return [d for d in past_weekdays(month)
+                if not (days.get(d) or {}).get("skip")]
+    return [d for d in past_weekdays(month) if is_empty_day(days, d)]
+
+
+def example_days(month, test, limit=10):
+    """The most recent filled days, as (date, notes). A test run only looks at
+    earlier months, so Codex cannot hand this month's entries back."""
+    try:
+        months = sorted(f[:-4] for f in os.listdir(LOG_DIR)
+                        if re.fullmatch(r"\d{4}-\d{2}\.txt", f))
+    except FileNotFoundError:
+        months = []
+    out = []
+    for m in reversed(months):
+        if m > month or (test and m == month):
+            continue
+        try:
+            days = read_log(m)
+        except ValueError:
+            continue
+        for d in sorted(days, reverse=True):
+            if days[d]["notes"]:
+                out.append((d, days[d]["notes"]))
+                if len(out) >= limit:
+                    return out[::-1]
+    return out[::-1]
+
+
+def autofill_prompt(cfg, month, targets, test=False):
+    parts = [
+        "Work out what I did at work on each of the days below and write my "
+        "timesheet activity lines for them.",
+        "Days:\n" + "\n".join(f"- {d.isoformat()} ({d.strftime('%A')})"
+                              for d in targets),
+        "Where to look (use everything you can reach, and keep going if one "
+        "source is unavailable):\n"
+        "- Jira: issues I was assigned to, created, moved between statuses, "
+        "commented on or logged against on those days.\n"
+        "- OCI DevOps, only if it is reachable right now (it needs the VPN): "
+        "pull requests I opened, updated, merged or reviewed, and my review "
+        "comments, on those days. Use whatever you have for it (a connector or "
+        "the `oci` CLI). If it does not answer, skip it and carry on.\n"
+        "- Do not use GitHub or the `gh` CLI at all: this project is not "
+        "there.\n"
+        "- Local git activity. Find the project repositories on this machine: "
+        "the folders my Codex sessions ran in, the projects listed in "
+        "~/.codex/config.toml, and their worktrees (`git worktree list`). In "
+        "each one, for each day, read my commits on every branch (`git log "
+        "--all --author=<the repo's user.email> --since=... --until=... "
+        "--date=iso`) and the reflog (`git reflog --date=iso`) for commits, "
+        "branch checkouts, rebases and merges. Branch names and commit "
+        "subjects usually carry the ticket key. This is local: do not fetch or "
+        "pull, the remote may be unreachable.\n"
+        "- Slack, if you have a tool for it: what I wrote or was asked about.\n"
+        "- Codex sessions: the session files under ~/.codex/sessions/YYYY/MM/DD "
+        "for each day show what I worked on with Codex.\n"
+        "- Anything else related to the project that shows my activity on those "
+        "days (calendar meetings, documents, notes).",
+        "Format of each line:\n"
+        "- starts with `- `, then the Jira key and a colon when the work belongs "
+        "to a ticket: `- KEY-1234: short description`.\n"
+        "- work with no ticket has no key: `- code review`.\n"
+        "- short, plain, lower case after the key, saying what was done or is "
+        "in progress (`merged ...`, `working on ...`, `sent to review`). No "
+        "hours, no links, no names of people.\n"
+        "- one to four lines a day, the most significant work first. One ticket "
+        "can appear on several days and more than once in a day.",
+    ]
+    examples = example_days(month, test)
+    if examples:
+        parts.append(
+            "These are entries I wrote myself. Match their wording and level of "
+            "detail:\n\n" + "\n\n".join(
+                d.isoformat() + "\n" + "\n".join(notes) for d, notes in examples))
+    hint = str(cfg.get("autofill_hint", "")).strip()
+    if hint:
+        parts.append("More from me:\n" + hint)
+    rules = [
+        "Rules:\n"
+        "- Only read. Do not create, edit or delete any file, ticket, pull "
+        "request or message.\n"
+        "- Only count work on this project. Ignore repositories, pull "
+        "requests and sessions that belong to something else.\n"
+        "- Only write what you found evidence for on that specific day. If you "
+        "find nothing for a day, return it with an empty `lines` list; do not "
+        "guess or copy a neighbouring day.\n"
+        "- Return every day listed above exactly once, dates as YYYY-MM-DD."]
+    parts.append("\n".join(rules))
+    return "\n\n".join(parts) + "\n"
+
+
+def run_codex(prompt):
+    codex = find_codex()
+    if not codex:
+        raise ValueError("Codex is not installed (no `codex` command found).")
+    with tempfile.TemporaryDirectory(prefix="freshfreaks-") as tmp:
+        schema, out = os.path.join(tmp, "schema.json"), os.path.join(tmp, "out.json")
+        with open(schema, "w") as f:
+            json.dump(AUTOFILL_SCHEMA, f)
+        work = os.path.join(tmp, "work")
+        os.mkdir(work)
+        try:
+            r = subprocess.run(
+                [codex, "exec", "--ephemeral", "--skip-git-repo-check",
+                 "-C", work, "-s", "workspace-write",
+                 "-c", "sandbox_workspace_write.network_access=true",
+                 "--color", "never", "--output-schema", schema, "-o", out, "-"],
+                input=prompt, text=True, capture_output=True,
+                timeout=CODEX_TIMEOUT, env={**os.environ, "PATH": TOOL_PATH})
+        except subprocess.TimeoutExpired:
+            raise ValueError(
+                f"Codex did not finish in {CODEX_TIMEOUT // 60} minutes.")
+        try:
+            with open(out) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            tail = (r.stderr or r.stdout or "").strip()[-600:]
+            raise ValueError(
+                f"Codex gave no usable answer (exit {r.returncode}). {tail}")
+
+
+def clean_lines(lines):
+    out = []
+    for ln in lines if isinstance(lines, list) else []:
+        for part in str(ln).splitlines():
+            part = part.strip().lstrip("-*\u2022").strip()
+            if part:
+                out.append("- " + part)
+    return out
+
+
+def autofill_job(month, test, targets, prompt):
+    result = error = None
+    try:
+        if test:
+            with LOG_LOCK:
+                hold_log(month)
+        got = run_codex(prompt)
+        found = {}
+        for item in got.get("days", []) if isinstance(got, dict) else []:
+            try:
+                d = date.fromisoformat(str(item.get("date")))
+            except (ValueError, AttributeError):
+                continue
+            if d in targets:
+                found[d] = clean_lines(item.get("lines"))
+        if test:
+            days = read_log(month)
+            result = {"test": True, "month": month, "days": [{
+                "date": d.isoformat(), "dow": d.strftime("%a"),
+                "yours": "\n".join(days[d]["notes"]) if d in days else "",
+                "codex": "\n".join(found.get(d, []))} for d in targets]}
+        else:
+            filled = []
+            with LOG_LOCK:
+                secs = default_secs(load_config())
+                days = read_log(month)
+                for d in targets:
+                    # Never touch a day that was filled in while Codex ran.
+                    if found.get(d) and is_empty_day(days, d):
+                        days[d] = {"secs": secs, "id": None, "notes": found[d],
+                                   "skip": False}
+                        filled.append(d)
+                if filled:
+                    write_log(month, days)
+            result = {"test": False, "month": month,
+                      "filled": [d.isoformat() for d in filled],
+                      "empty": [d.isoformat() for d in targets
+                                if d not in filled]}
+    except Exception as e:   # the page is the only place this can be reported
+        error = str(e) or type(e).__name__
+    finally:
+        with LOG_LOCK:
+            release_logs()
+    with AUTOFILL_LOCK:
+        AUTOFILL.update(running=False, result=result, error=error)
+
+
+def autofill_status():
+    with AUTOFILL_LOCK:
+        st = dict(AUTOFILL)
+    started = st.pop("started")
+    st["elapsed"] = int(time.time() - started) if st["running"] else 0
+    return st
+
+
+def web_autofill(cfg, data):
+    """Start a Codex run for the month, or dismiss the last result."""
+    if data.get("dismiss"):
+        with AUTOFILL_LOCK:
+            if not AUTOFILL["running"]:
+                AUTOFILL.update(result=None, error=None)
+        return autofill_status()
+    month, test = month_arg(data.get("month")), bool(data.get("test"))
+    if not find_codex():
+        raise ValueError("Codex is not installed (no `codex` command found).")
+    targets = autofill_targets(month, test)
+    if not targets:
+        raise ValueError("No days to fill in this month.")
+    prompt = autofill_prompt(cfg, month, targets, test)
+    with AUTOFILL_LOCK:
+        if AUTOFILL["running"]:
+            raise ValueError("Codex is already running. Wait for it to finish.")
+        AUTOFILL.update(running=True, month=month, test=test,
+                        started=time.time(), result=None, error=None)
+    threading.Thread(target=autofill_job, args=(month, test, targets, prompt),
+                     daemon=True).start()
+    return autofill_status()
+
+
+def web_hint(cfg, data):
+    cfg["autofill_hint"] = str(data.get("hint", "")).strip()
+    save_config(cfg)
+    return {"ok": True}
+
+
 WEB_ACTIONS = {"/api/app": web_app, "/api/login": web_login,
                "/api/business": web_business, "/api/template": web_template,
-               "/api/push": web_push}
+               "/api/push": web_push, "/api/autofill": web_autofill,
+               "/api/hint": web_hint}
 
 def serve(args):
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -438,6 +746,7 @@ def serve(args):
         cfg0["web_token"] = secrets.token_urlsafe(24)
         save_config(cfg0)
     token = cfg0["web_token"]
+    release_logs()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -479,13 +788,18 @@ def serve(args):
                     q = urllib.parse.parse_qs(parsed.query)
                     return self.send(200, month_payload(
                         cfg, month_arg(q.get("m", [""])[0])))
+                if self.command == "GET" and parsed.path == "/api/autofill":
+                    return self.send(200, autofill_status())
                 size = int(self.headers.get("Content-Length") or 0)
                 data = json.loads(self.rfile.read(size) or b"{}")
                 if self.command == "POST" and parsed.path == "/api/day":
-                    save_day(cfg, data)
+                    with LOG_LOCK:
+                        save_day(cfg, data)
                     return self.send(200, {"ok": True})
                 if self.command == "POST" and parsed.path in WEB_ACTIONS:
-                    return self.send(200, WEB_ACTIONS[parsed.path](cfg, data))
+                    with LOG_LOCK:
+                        out = WEB_ACTIONS[parsed.path](cfg, data)
+                    return self.send(200, out)
                 return self.send(404, {"error": "not found"})
             except (ApiError, ValueError, KeyError) as e:
                 return self.send(400, {"error": str(e)})
@@ -578,7 +892,21 @@ PAGE = r"""<!doctype html>
   .hint { color: var(--muted); font-size: 13px; margin: 4px 0; }
   .hint.error { color: var(--warn); }
   .hint.ok { color: var(--ok); }
+  .cmp { display: grid; grid-template-columns: 70px 1fr 1fr; gap: 6px 14px;
+         margin: 10px 0; font-size: 13px; }
+  .cmp > div { white-space: pre-wrap; overflow-wrap: anywhere;
+               border-top: 1px solid var(--line); padding-top: 6px; }
+  .cmp .head { font-weight: 600; border-top: 0; padding-top: 0; }
+  .cmp .none { color: var(--muted); }
+  #setup textarea { margin: 6px 0 8px; }
+  #setup .fields + button, #setup textarea + button { margin-right: 8px; }
   @media (max-width: 560px) {
+    .cmp { grid-template-columns: 1fr; }
+    .cmp .head { display: none; }
+    .cmp .date { font-weight: 600; }
+    .cmp .yours::before { content: "Yours\A"; color: var(--muted); }
+    .cmp .codex::before { content: "Codex\A"; color: var(--muted); }
+    .cmp .yours, .cmp .codex { border-top: 0; padding-top: 0; }
     .day { grid-template-columns: 70px 60px 1fr; }
     .state { grid-column: 1 / -1; text-align: left; padding-top: 0; }
   }
@@ -592,6 +920,7 @@ PAGE = r"""<!doctype html>
     <button id="next" aria-label="Next month">&rarr;</button>
     <span class="spacer"></span>
     <button id="setupBtn">Setup</button>
+    <button id="autofill">Autofill with Codex</button>
     <button id="upload" class="primary">Upload to FreshBooks</button>
   </header>
   <p id="summary"></p>
@@ -602,6 +931,7 @@ PAGE = r"""<!doctype html>
 <script>
 const TOKEN = "__TOKEN__";
 let state = null;
+let jobRunning = false;
 const $ = id => document.getElementById(id);
 
 async function call(method, path, body) {
@@ -658,7 +988,68 @@ function renderSummary() {
   up.disabled = !waiting || !state.logged_in || !state.has_template;
   up.title = !state.logged_in ? "Connect to FreshBooks in Setup first"
     : !state.has_template ? "Choose a template in Setup first" : "";
+  const af = $("autofill");
+  af.disabled = !missing || jobRunning || !state.setup.has_codex;
+  af.title = !state.setup.has_codex ? "The Codex CLI is not installed"
+    : jobRunning ? "Codex is running"
+    : !missing ? "No missing weekdays in this month"
+    : `Ask Codex to fill the ${missing} missing weekday(s) from Jira, pull requests, Slack and Codex sessions`;
 }
+
+function showComparison(r) {
+  const cells = [
+    el("div", {className: "head", textContent: "Day"}),
+    el("div", {className: "head", textContent: "Yours"}),
+    el("div", {className: "head", textContent: "Codex"})];
+  for (const d of r.days) {
+    cells.push(
+      el("div", {className: "date", textContent: `${d.date.slice(8)} ${d.dow}`}),
+      el("div", {className: "yours" + (d.yours ? "" : " none"), textContent: d.yours || "nothing logged"}),
+      el("div", {className: "codex" + (d.codex ? "" : " none"), textContent: d.codex || "nothing found"}));
+  }
+  const found = r.days.filter(d => d.codex).length;
+  showMsg([
+    el("strong", {textContent: `Test autofill for ${r.month}: Codex found activity on ${found} of ${r.days.length} day(s).`}),
+    el("p", {className: "hint", textContent: "Nothing was saved. This month's entries were kept out of the prompt and moved out of the log folder while Codex ran."}),
+    el("div", {className: "cmp"}, ...cells),
+    el("div", {className: "actions"}, el("button", {textContent: "Close", onclick: async () => {
+      hideMsg();
+      try { await call("POST", "/api/autofill", {dismiss: true}); } catch (e) {}
+    }}))]);
+}
+
+async function pollJob(initial) {
+  let st;
+  try { st = await call("GET", "/api/autofill"); }
+  catch (e) { jobRunning = false; if (state) renderSummary(); return showMsg(e.message, true); }
+  jobRunning = st.running;
+  if (state) renderSummary();
+  if (st.running) {
+    const t = `${Math.floor(st.elapsed / 60)}:${String(st.elapsed % 60).padStart(2, "0")}`;
+    showMsg(`Codex is ${st.test ? "regenerating" : "filling in"} ${st.month}… ${t}. This takes a few minutes; you can keep working.`);
+    return setTimeout(pollJob, 3000);
+  }
+  if (st.error) { if (!initial) showMsg(`Autofill failed: ${st.error}`, true); return; }
+  const r = st.result;
+  if (!r) return;
+  if (r.test) return showComparison(r);
+  if (initial) return;
+  if (state && state.month === r.month) {
+    if (document.activeElement) document.activeElement.blur();
+    await load(state.month, true);
+  }
+  const parts = [`Codex filled ${r.filled.length} day(s)${r.filled.length ? ": " + r.filled.join(", ") : ""}.`];
+  if (r.filled.length) parts.push(" Check them before you upload.");
+  if (r.empty.length) parts.push(el("p", {className: "hint", textContent: `Nothing found for: ${r.empty.join(", ")}`}));
+  showMsg(parts);
+}
+
+async function startAutofill(test) {
+  if (document.activeElement) document.activeElement.blur();
+  await call("POST", "/api/autofill", {month: state.month, test});
+  await pollJob();
+}
+$("autofill").onclick = () => startAutofill(false).catch(e => showMsg(e.message, true));
 
 function renderRow(d) {
   const row = el("div", {className: "day"});
@@ -744,6 +1135,8 @@ function renderSetup() {
   const pasted = el("input", {placeholder: "Paste the address you were redirected to",
     ariaLabel: "Redirected address"});
   const tday = el("input", {type: "date", ariaLabel: "Template day"});
+  const hint = el("textarea", {value: s.autofill_hint, rows: 3,
+    placeholder: "Extra instructions for Codex (optional)", ariaLabel: "Extra instructions for Codex"});
   const note = el("p", {className: "hint"});
   const run = async fn => {
     note.className = "hint"; note.textContent = "Working…";
@@ -788,6 +1181,25 @@ function renderSetup() {
       await call("POST", "/api/template", {date: tday.value});
       await load(state.month, true);
     })}),
+    el("h3", {textContent: "4. Autofill with Codex"}),
+    el("p", {className: "hint" + (s.has_codex ? "" : " error"), textContent: s.has_codex
+      ? "Autofill asks Codex to work out what you did from Jira, pull requests, Slack and your "
+        + "Codex sessions, and fills the missing weekdays. Anything you add here is sent along "
+        + "(repository folders, Jira project, Slack channels, wording you want)."
+      : "The Codex CLI was not found on this Mac, so autofill is off."}),
+    hint,
+    el("button", {textContent: "Save", onclick: () => run(async () => {
+      await call("POST", "/api/hint", {hint: hint.value});
+      state.setup.autofill_hint = hint.value;
+      note.textContent = "Saved."; note.className = "hint ok";
+    })}),
+    el("button", {textContent: "Test autofill", disabled: !s.has_codex,
+      title: "Regenerate this whole month with Codex and compare with what you wrote. Saves nothing.",
+      onclick: () => run(async () => {
+        await call("POST", "/api/hint", {hint: hint.value});
+        await startAutofill(true);
+        note.textContent = "";
+      })}),
     note);
 }
 
@@ -841,7 +1253,7 @@ $("upload").onclick = async () => {
   } catch (e) { showMsg(e.message, true); }
 };
 
-load();
+load().then(() => pollJob(true));
 </script>
 </body>
 </html>

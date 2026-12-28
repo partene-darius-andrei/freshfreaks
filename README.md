@@ -43,6 +43,7 @@ read the warning below. I mean it.
 - [Install](#install)
 - [Connect it to FreshBooks (once)](#connect-it-to-freshbooks-once)
 - [Daily use](#daily-use)
+- [Autofill with Codex (optional)](#autofill-with-codex-optional)
 - [Upload at the end of the month](#upload-at-the-end-of-the-month)
 - [Where your data lives](#where-your-data-lives)
 - [Update, stop, uninstall](#update-stop-uninstall)
@@ -200,6 +201,34 @@ becomes available.
 - **Day off** marks a holiday or a day with nothing to bill. It stops counting
   as missing and is never uploaded. **Undo** brings it back.
 - The arrows at the top move between months.
+
+## Autofill with Codex (optional)
+
+If I forgot a few days, I let [Codex](https://developers.openai.com/codex)
+work out what I did.
+
+- **Autofill with Codex** (top of the page) fills every missing weekday of the
+  month on screen. It never changes a day that already has text, is a day off
+  or is uploaded.
+- Codex runs in the background for a few minutes. It is asked to read Jira,
+  my pull requests on OCI DevOps (only when it is reachable, so on the VPN),
+  my local git commits and branch switches, Slack, my Codex sessions and
+  anything else it can reach, and to write lines in the
+  same style as the days I already filled. It is told to only read, and to
+  leave a day empty when it finds nothing for it.
+- The lines are saved like anything I type: nothing goes to FreshBooks until I
+  click Upload. **I read them first.** It can get things wrong.
+- **Setup → 4. Autofill with Codex** has a box for extra instructions
+  (repository folders, Jira project, Slack channels) and a **Test autofill**
+  button. The test regenerates the whole month and puts its lines next to
+  mine. It saves nothing. So that Codex cannot just read my answers, that
+  month is left out of the request and its file is moved out of the `log`
+  folder (to `~/.config/freshfreaks/held/`) until Codex finishes.
+
+It needs the Codex CLI installed and signed in. What Codex can see depends on
+what is connected in my Codex: no Jira or Slack connector there, no Jira or
+Slack here. My recent entries and the extra instructions are sent to Codex as
+part of the request.
 
 ## Upload at the end of the month
 
