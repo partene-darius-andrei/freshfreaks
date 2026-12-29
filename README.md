@@ -240,8 +240,13 @@ What to know:
 
 - Each day becomes one time entry in FreshBooks, with your notes as the
   description.
-- Uploaded days are marked "Uploaded" and locked. They are never sent twice.
-  To change one afterwards, edit it in FreshBooks.
+- Uploaded days are marked "Uploaded" and locked. They are never sent twice
+  by accident.
+- To change one afterwards, click **Re-upload** under "Uploaded". The day
+  unlocks and shows "Upload again"; fix the notes or hours, then click
+  **Upload to FreshBooks**. It replaces that day's entry in FreshBooks with
+  the new notes and hours and the current template, instead of adding a
+  second one. If you deleted the entry in FreshBooks, it is created again.
 - A day that already has a time entry in FreshBooks is skipped, so entries you
   added by hand are not doubled.
 - You can upload more than once a month. Only days not yet uploaded are sent.
@@ -272,7 +277,8 @@ The monthly files are plain text you can read, back up or fix by hand:
 
 Each day starts with a line holding the date and the hours. `skip` means a day
 off. A `#number` at the end means the day was uploaded; the number is the
-FreshBooks entry.
+FreshBooks entry. `#number  changed` means the day was reopened with
+**Re-upload** and will replace that entry at the next upload.
 
 ## Update, stop, uninstall
 

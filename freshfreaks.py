@@ -37,7 +37,8 @@ LOG_DIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "log")
 ICON_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icon.svg")
 TEMPLATE_FIELDS = ("client_id", "project_id", "service_id", "task_id",
                    "billable", "internal", "identity_id")
-DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(skip|\d+(?:[:.]\d+)?))?(?:\s+#(\d+))?\s*$")
+DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(skip|\d+(?:[:.]\d+)?))?"
+                    r"(?:\s+#(\d+)(\s+changed)?)?\s*$")
 
 
 
@@ -214,10 +215,13 @@ def release_logs():
 
 
 def read_log(month):
-    """-> {date: {"secs": int, "id": str|None, "notes": [str], "skip": bool}}
+    """-> {date: {"secs": int, "id": str|None, "notes": [str], "skip": bool,
+                  "changed": bool}}
 
     A "skip" day is a day off (holiday, nothing to bill): never uploaded and
-    not counted as missing. Its header line reads `YYYY-MM-DD  skip`."""
+    not counted as missing. Its header line reads `YYYY-MM-DD  skip`.
+    A "changed" day was uploaded and then reopened: the next upload replaces
+    its FreshBooks entry. Its header line ends with `#id  changed`."""
     days, cur = {}, None
     try:
         with open(log_path(month)) as f:
@@ -234,7 +238,8 @@ def read_log(month):
             cur = days[d] = {"secs": parse_hours(m.group(2))
                              if m.group(2) and not skip
                              else default_secs(load_config()),
-                             "id": m.group(3), "notes": [], "skip": skip}
+                             "id": m.group(3), "notes": [], "skip": skip,
+                             "changed": bool(m.group(4))}
         elif line.strip():
             if cur is None:
                 raise ValueError(
@@ -254,6 +259,8 @@ def write_log(month, days):
         head = f"{d}  {fmt_hours(e['secs'])}"
         if e["id"]:
             head += f"  #{e['id']}"
+            if e.get("changed"):
+                head += "  changed"
         # A note line that looks like a date header would start a new day.
         notes = ["- " + n if DAY_RE.match(n) else n for n in e["notes"]]
         out += [head, *notes, ""]
@@ -273,7 +280,8 @@ def month_last(month):
 
 
 def build_plan(cfg, month, force=False):
-    """-> (days, plan, skipped). plan is [(date, request body)]."""
+    """-> (days, plan, skipped). plan is [(date, request body, entry id)];
+    the entry id is set for a day that is uploaded again and replaces it."""
     tpl = cfg.get("template")
     if not tpl:
         raise ValueError("No template yet. Choose one in Setup.")
@@ -282,9 +290,10 @@ def build_plan(cfg, month, force=False):
     plan, skipped = [], []
     for d in sorted(days):
         e = days[d]
-        if e["id"] or e.get("skip") or not e["notes"]:
+        again = bool(e["id"] and e.get("changed"))
+        if (e["id"] and not again) or e.get("skip") or not e["notes"]:
             continue
-        if not force and entries_for_day(cfg, d):
+        if not again and not force and entries_for_day(cfg, d):
             skipped.append(d)
             continue
         body = {k: tpl[k] for k in TEMPLATE_FIELDS if tpl.get(k) is not None}
@@ -293,16 +302,25 @@ def build_plan(cfg, month, force=False):
         body["started_at"] = utc_iso(
             datetime.combine(d, dtime(hh, mm)).astimezone())
         body["is_logged"] = True
-        plan.append((d, body))
+        plan.append((d, body, e["id"] if again else None))
     return days, plan, skipped
 
 
 def execute_plan(cfg, month, days, plan, report=lambda d, entry_id: None):
     path = f"/timetracking/business/{cfg['business_id']}/time_entries"
     done = []
-    for d, body in plan:
-        r = api(cfg, "POST", path, {"time_entry": body})
-        days[d]["id"] = str(r.get("time_entry", {}).get("id") or "0")
+    for d, body, entry_id in plan:
+        r = None
+        if entry_id and entry_id != "0":
+            try:
+                r = api(cfg, "PUT", f"{path}/{entry_id}", {"time_entry": body})
+            except ApiError as e:
+                if e.status != 404:   # deleted in FreshBooks: create it again
+                    raise
+        if r is None:
+            r = api(cfg, "POST", path, {"time_entry": body})
+        days[d]["id"] = str(r.get("time_entry", {}).get("id") or entry_id or "0")
+        days[d]["changed"] = False
         write_log(month, days)   # record each upload as it happens
         done.append(d)
         report(d, days[d]["id"])
@@ -323,6 +341,7 @@ def month_payload(cfg, month):
             "hours": fmt_hours(e["secs"]) if e and not e.get("skip") else "",
             "notes": "\n".join(e["notes"]) if e else "",
             "id": e["id"] if e else None,
+            "changed": bool(e and e["id"] and e.get("changed")),
             "skipped": bool(e and e.get("skip")),
         })
         d += timedelta(days=1)
@@ -341,12 +360,24 @@ def save_day(cfg, data):
     d = date.fromisoformat(data["date"])
     month = d.strftime("%Y-%m")
     days = read_log(month)
-    if d in days and days[d]["id"]:
-        raise ValueError(f"{d} is already uploaded; edit it in FreshBooks.")
     notes = [ln.rstrip() for ln in str(data.get("notes", "")).splitlines()
              if ln.strip()]
     hours = str(data.get("hours", "")).strip()
-    if data.get("skip"):
+    cur = days.get(d)
+    if cur and cur["id"]:
+        # An uploaded day opens only through Re-upload, and stays open until
+        # the next upload replaces its FreshBooks entry.
+        if not (data.get("reupload") or cur.get("changed")):
+            raise ValueError(
+                f"{d} is already uploaded. Click Re-upload to change it.")
+        if data.get("skip") or not notes:
+            raise ValueError(
+                f"{d} is already uploaded, so it cannot be emptied here. "
+                "Delete the entry in FreshBooks instead.")
+        days[d] = {"secs": parse_hours(hours) if hours else default_secs(cfg),
+                   "id": cur["id"], "notes": notes, "skip": False,
+                   "changed": True}
+    elif data.get("skip"):
         days[d] = {"secs": default_secs(cfg), "id": None, "notes": [],
                    "skip": True}
     elif notes:
@@ -364,8 +395,8 @@ def web_push(cfg, data):
     days, plan, skipped = build_plan(cfg, month)
     out = {
         "plan": [{"date": d.isoformat(), "hours": fmt_hours(b["duration"]),
-                  "note": b["note"]} for d, b in plan],
-        "total": fmt_hours(sum(b["duration"] for _, b in plan)),
+                  "note": b["note"], "again": bool(i)} for d, b, i in plan],
+        "total": fmt_hours(sum(b["duration"] for _, b, _ in plan)),
         "skipped": [d.isoformat() for d in skipped],
     }
     if data.get("confirm"):
@@ -975,7 +1006,7 @@ function toMinutes(h) {
 function renderSummary() {
   const logged = state.days.filter(d => d.notes.trim());
   const missing = state.days.filter(isMissing).length;
-  const waiting = logged.filter(d => !d.id).length;
+  const waiting = logged.filter(d => !d.id || d.changed).length;
   const off = state.days.filter(d => d.skipped).length;
   const mins = logged.reduce((t, d) => t + toMinutes(d.hours || state.default_hours), 0);
   const s = $("summary");
@@ -1065,10 +1096,16 @@ function renderRow(d) {
       + (d.skipped ? " skipped" : "");
     notes.placeholder = d.skipped ? "Day off" : "What did you do?";
     notes.rows = Math.max(1, notes.value.split("\n").length);
-    hours.disabled = notes.disabled = !!d.id || d.skipped;
-    st.className = "state" + (d.id ? " uploaded" : isMissing(d) ? " missing" : "");
+    const locked = !!d.id && !d.changed;
+    hours.disabled = notes.disabled = locked || d.skipped;
+    st.className = "state" + (locked ? " uploaded" : isMissing(d) ? " missing" : "");
     st.replaceChildren();
-    if (d.id) st.textContent = "Uploaded";
+    if (locked) {
+      st.append("Uploaded", el("br"), el("button", {className: "link", textContent: "Re-upload",
+        title: "Unlock this day so you can change it. The next upload replaces its FreshBooks entry.",
+        onclick: reopen}));
+    }
+    else if (d.id) st.textContent = "Upload again";
     else if (d.skipped) {
       st.append("Day off", el("br"), el("button", {className: "link", textContent: "Undo",
         onclick: () => setSkip(false)}));
@@ -1091,6 +1128,17 @@ function renderRow(d) {
     }
   }
 
+  async function reopen() {
+    try {
+      await call("POST", "/api/day", {date: d.date, hours: d.hours, notes: d.notes, reupload: true});
+      d.changed = true;
+      hideMsg();
+    } catch (e) { showMsg(`${d.date}: ${e.message}`, true); }
+    paint();
+    renderSummary();
+    if (d.changed) notes.focus();
+  }
+
   async function setSkip(on) {
     try {
       await call("POST", "/api/day", {date: d.date, skip: on, hours: "", notes: ""});
@@ -1110,7 +1158,11 @@ function renderRow(d) {
       d.hours = notes.value.trim() ? (hours.value || state.default_hours) : "";
       hours.value = d.hours;
       hideMsg();
-    } catch (e) { showMsg(`${d.date}: ${e.message}`, true); }
+    } catch (e) {
+      showMsg(`${d.date}: ${e.message}`, true);
+      // An uploaded day cannot be emptied: put back what is saved.
+      if (d.id) { notes.value = d.notes; hours.value = d.hours; }
+    }
     paint();
     renderSummary();
   }
@@ -1238,7 +1290,8 @@ $("upload").onclick = async () => {
     if (!p.plan.length) { parts.push("Nothing to upload."); return showMsg(parts); }
     parts.unshift(
       el("strong", {textContent: `Upload ${p.plan.length} day(s), ${p.total} hours?`}),
-      el("ul", null, ...p.plan.map(x => el("li", {textContent: `${x.date}  ${x.hours}`}))));
+      el("ul", null, ...p.plan.map(x => el("li", {textContent:
+        `${x.date}  ${x.hours}${x.again ? "  (replaces the uploaded entry)" : ""}`}))));
     parts.push(el("div", {className: "actions"},
       el("button", {className: "primary", textContent: "Upload", onclick: async ev => {
         ev.target.disabled = true;
