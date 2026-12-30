@@ -10,7 +10,7 @@ FreshBooks as time entries.
 I'm sharing it in case you have the same problem. Before you use it, please
 read the warning below. I mean it.
 
-![The FreshFreaks page: one row per day, missing weekdays highlighted](docs/screenshot.png)
+![The FreshFreaks page: the days-off calendar on top, then one row per working day, uploaded days in green and a missing day highlighted](docs/screenshot.png)
 
 > [!CAUTION]
 > # ⚠️ THIS IS HEAVILY AI-GENERATED CODE. READ THIS FIRST.
@@ -52,17 +52,19 @@ read the warning below. I mean it.
 
 ## What it does
 
-- Shows the month as one row per day: hours on the left, what you did on the
-  right. It saves as you go.
-- Highlights weekdays you forgot, so catching up takes a minute.
-- **Copy previous** fills an empty day from the last one you logged.
-- **Day off** marks a holiday or a day with nothing to bill.
+- Shows the month as one row per working day, with a box for what you did.
+  Weekends and days off are left out. It saves as you type.
+- Highlights weekdays you forgot in red, and turns uploaded days green.
+- **Days off** (🌴) opens a calendar where you click the holidays and leave
+  days, for this month or ahead of time for the next ones.
+- **Autofill with Codex** (✨) is optional: it asks Codex to work out what
+  you did on the days you forgot.
 - **Upload to FreshBooks** creates one time entry per day, using the project,
   service and billable setting you chose once during setup.
 
 I built it for how I work: nearly all my days go to the same project and
-service. Every upload uses that one combination; only the hours and the
-description change. If your days are split across several projects, this will
+service. Every upload uses that one combination; only the
+description changes. If your days are split across several projects, this will
 not fit you well.
 
 ## Not technical? Let an AI help you
@@ -172,7 +174,7 @@ FreshBooks only lets outside tools in if you register them. You do this once.
 ### 2. Fill in the Setup panel in FreshFreaks
 
 The Setup panel is open the first time you start the app. Later you can reach
-it with the **Setup** button.
+it with the ⚙️ button (Setup).
 
 1. **FreshBooks app.** Paste the Client ID and Client Secret, and make sure the
    redirect URI is exactly the one you gave FreshBooks. Click **Save and open
@@ -192,14 +194,25 @@ becomes available.
 ## Daily use
 
 - Click into a day and type what you did. I write one line per activity,
-  for example `- fixed the login bug`. It saves when you click elsewhere.
-- Change the hours box if the day was not the usual length. `6:30`, `6.5` and
-  `6` all work. Leave it alone to use the hours from your template.
-- Weekdays with nothing in them are highlighted and counted at the top.
-- **Copy previous** fills an empty day with the text and hours of the last
-  day you logged.
-- **Day off** marks a holiday or a day with nothing to bill. It stops counting
-  as missing and is never uploaded. **Undo** brings it back.
+  for example `- fixed the login bug`. It saves about a second after you
+  stop typing, and when you click elsewhere.
+- Every day gets the hours from your template. The page has no hours box;
+  for the odd day that differs, change the hours on its line in the log file
+  (see [Where your data lives](#where-your-data-lives)).
+- Weekdays with nothing in them are highlighted in red and counted at the
+  top.
+- A small badge on the right of a day says **Saved** (not uploaded yet) or
+  **Edited** (changed after it was uploaded). Uploaded days are green and
+  have no badge.
+- **Days off** (the 🌴 button at the top) opens a calendar of the month on
+  screen, Monday to Friday. Click a day to mark it as a day off (a holiday,
+  leave, nothing to bill), click it again to undo. A day off stops counting
+  as missing, is never uploaded, and disappears from the list of days. A day
+  that already has notes cannot be marked. Use the arrows to go to next
+  month and enter days off ahead of time.
+- Weekends are not shown. If I work on one, I add it to the log file by
+  hand (see [Where your data lives](#where-your-data-lives)); a weekend day
+  that has notes does show up.
 - The arrows at the top move between months.
 
 ## Autofill with Codex (optional)
@@ -207,8 +220,8 @@ becomes available.
 If I forgot a few days, I let [Codex](https://developers.openai.com/codex)
 work out what I did.
 
-- **Autofill with Codex** (top of the page) fills every missing weekday of the
-  month on screen. It never changes a day that already has text, is a day off
+- **Autofill with Codex** (the ✨ button at the top) fills every missing
+  weekday of the month on screen. It never changes a day that already has text, is a day off
   or is uploaded.
 - Codex runs in the background for a few minutes. It is asked to read Jira,
   my pull requests on OCI DevOps (only when it is reachable, so on the VPN),
@@ -232,24 +245,27 @@ part of the request.
 
 ## Upload at the end of the month
 
-1. Click **Upload to FreshBooks**.
-2. Check the list it shows: the days and the total hours.
-3. Click **Upload**.
+Click **Upload to FreshBooks**. It uploads straight away, with no
+confirmation step, and then says how many days and hours it sent.
 
 What to know:
 
 - Each day becomes one time entry in FreshBooks, with your notes as the
   description.
-- Uploaded days are marked "Uploaded" and locked. They are never sent twice
-  by accident.
-- To change one afterwards, click **Re-upload** under "Uploaded". The day
-  unlocks and shows "Upload again"; fix the notes or hours, then click
-  **Upload to FreshBooks**. It replaces that day's entry in FreshBooks with
-  the new notes and hours and the current template, instead of adding a
-  second one. If you deleted the entry in FreshBooks, it is created again.
+- Uploaded days turn green. They are never sent twice by accident.
+- To change one afterwards, just edit its text. The day shows "Edited";
+  click **Upload to FreshBooks** and it replaces that day's entry in FreshBooks
+  with the new notes and the current template, instead of adding a second
+  one. If you deleted the entry in FreshBooks, it is created again.
+- To have Codex write a day again, click the circular arrow on that day
+  (**Redo with Codex**; it starts straight away). It throws away the day's
+  notes and writes them from scratch (the old notes are kept away from
+  Codex), keeps the hours, and on an uploaded day sets it to "Edited". If
+  Codex finds nothing, your notes stay as they were.
 - A day that already has a time entry in FreshBooks is skipped, so entries you
   added by hand are not doubled.
-- You can upload more than once a month. Only days not yet uploaded are sent.
+- You can upload more than once a month. Only days that are new or edited
+  are sent.
 - **Open FreshBooks afterwards and check the result.** I do, and so should you.
 
 ## Where your data lives
@@ -277,8 +293,8 @@ The monthly files are plain text you can read, back up or fix by hand:
 
 Each day starts with a line holding the date and the hours. `skip` means a day
 off. A `#number` at the end means the day was uploaded; the number is the
-FreshBooks entry. `#number  changed` means the day was reopened with
-**Re-upload** and will replace that entry at the next upload.
+FreshBooks entry. `#number  changed` means the day was changed after it was
+uploaded and will replace that entry at the next upload.
 
 ## Update, stop, uninstall
 

@@ -365,11 +365,11 @@ def save_day(cfg, data):
     hours = str(data.get("hours", "")).strip()
     cur = days.get(d)
     if cur and cur["id"]:
-        # An uploaded day opens only through Re-upload, and stays open until
+        # An uploaded day opens when the page changes it, and stays open until
         # the next upload replaces its FreshBooks entry.
         if not (data.get("reupload") or cur.get("changed")):
             raise ValueError(
-                f"{d} is already uploaded. Click Re-upload to change it.")
+                f"{d} is already uploaded. Reload the page and change it there.")
         if data.get("skip") or not notes:
             raise ValueError(
                 f"{d} is already uploaded, so it cannot be emptied here. "
@@ -514,7 +514,8 @@ AUTOFILL_SCHEMA = {
 }
 # One Codex run at a time. The run happens on its own thread, so anything that
 # rewrites the log takes LOG_LOCK.
-AUTOFILL = {"running": False, "month": None, "test": False, "started": 0,
+AUTOFILL = {"running": False, "month": None, "test": False, "date": None,
+            "started": 0,
             "result": None, "error": None}
 AUTOFILL_LOCK = threading.Lock()
 LOG_LOCK = threading.RLock()
@@ -552,9 +553,10 @@ def autofill_targets(month, test):
     return [d for d in past_weekdays(month) if is_empty_day(days, d)]
 
 
-def example_days(month, test, limit=10):
+def example_days(month, test, limit=10, leave_out=()):
     """The most recent filled days, as (date, notes). A test run only looks at
-    earlier months, so Codex cannot hand this month's entries back."""
+    earlier months, so Codex cannot hand this month's entries back; a day that
+    is being redone is left out for the same reason."""
     try:
         months = sorted(f[:-4] for f in os.listdir(LOG_DIR)
                         if re.fullmatch(r"\d{4}-\d{2}\.txt", f))
@@ -569,14 +571,14 @@ def example_days(month, test, limit=10):
         except ValueError:
             continue
         for d in sorted(days, reverse=True):
-            if days[d]["notes"]:
+            if days[d]["notes"] and d not in leave_out:
                 out.append((d, days[d]["notes"]))
                 if len(out) >= limit:
                     return out[::-1]
     return out[::-1]
 
 
-def autofill_prompt(cfg, month, targets, test=False):
+def autofill_prompt(cfg, month, targets, test=False, redo=False):
     parts = [
         "Work out what I did at work on each of the days below and write my "
         "timesheet activity lines for them.",
@@ -616,7 +618,7 @@ def autofill_prompt(cfg, month, targets, test=False):
         "- one to four lines a day, the most significant work first. One ticket "
         "can appear on several days and more than once in a day.",
     ]
-    examples = example_days(month, test)
+    examples = example_days(month, test, leave_out=targets if redo else ())
     if examples:
         parts.append(
             "These are entries I wrote myself. Match their wording and level of "
@@ -679,10 +681,12 @@ def clean_lines(lines):
     return out
 
 
-def autofill_job(month, test, targets, prompt):
+def autofill_job(month, test, targets, prompt, redo=False):
+    """redo: one day that already has notes is written again from scratch.
+    Its old notes are kept from Codex the same way a test run does it."""
     result = error = None
     try:
-        if test:
+        if test or redo:
             with LOG_LOCK:
                 hold_log(month)
         got = run_codex(prompt)
@@ -706,14 +710,25 @@ def autofill_job(month, test, targets, prompt):
                 secs = default_secs(load_config())
                 days = read_log(month)
                 for d in targets:
+                    cur = days.get(d)
+                    if redo:
+                        # Replace the notes; keep the hours. An uploaded day
+                        # is marked to replace its FreshBooks entry.
+                        if found.get(d) and not (cur or {}).get("skip"):
+                            days[d] = {
+                                "secs": cur["secs"] if cur else secs,
+                                "id": cur["id"] if cur else None,
+                                "notes": found[d], "skip": False,
+                                "changed": bool(cur and cur["id"])}
+                            filled.append(d)
                     # Never touch a day that was filled in while Codex ran.
-                    if found.get(d) and is_empty_day(days, d):
+                    elif found.get(d) and is_empty_day(days, d):
                         days[d] = {"secs": secs, "id": None, "notes": found[d],
                                    "skip": False}
                         filled.append(d)
                 if filled:
                     write_log(month, days)
-            result = {"test": False, "month": month,
+            result = {"test": False, "month": month, "redo": redo,
                       "filled": [d.isoformat() for d in filled],
                       "empty": [d.isoformat() for d in targets
                                 if d not in filled]}
@@ -744,16 +759,27 @@ def web_autofill(cfg, data):
     month, test = month_arg(data.get("month")), bool(data.get("test"))
     if not find_codex():
         raise ValueError("Codex is not installed (no `codex` command found).")
-    targets = autofill_targets(month, test)
+    redo = bool(data.get("date"))
+    if redo:   # one day, written again whatever it holds now
+        d = date.fromisoformat(str(data["date"]))
+        if d > date.today():
+            raise ValueError(f"{d} is in the future.")
+        month, test, targets = d.strftime("%Y-%m"), False, [d]
+        if (read_log(month).get(d) or {}).get("skip"):
+            raise ValueError(f"{d} is a day off.")
+    else:
+        targets = autofill_targets(month, test)
     if not targets:
         raise ValueError("No days to fill in this month.")
-    prompt = autofill_prompt(cfg, month, targets, test)
+    prompt = autofill_prompt(cfg, month, targets, test, redo)
     with AUTOFILL_LOCK:
         if AUTOFILL["running"]:
             raise ValueError("Codex is already running. Wait for it to finish.")
         AUTOFILL.update(running=True, month=month, test=test,
+                        date=targets[0].isoformat() if redo else None,
                         started=time.time(), result=None, error=None)
-    threading.Thread(target=autofill_job, args=(month, test, targets, prompt),
+    threading.Thread(target=autofill_job,
+                     args=(month, test, targets, prompt, redo),
                      daemon=True).start()
     return autofill_status()
 
@@ -858,13 +884,13 @@ PAGE = r"""<!doctype html>
   :root {
     --bg: #f6f6f4; --card: #fff; --text: #1d1d1f; --muted: #6e6e73;
     --line: #e2e2de; --accent: #2f6fde; --warn: #c2410c; --warn-bg: #fff4ec;
-    --ok: #1a7f37; --field: #fff;
+    --ok: #1a7f37; --ok-bg: #e9f7ec; --field: #fff;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #1c1c1e; --card: #2a2a2d; --text: #f2f2f4; --muted: #a0a0a6;
       --line: #3a3a3e; --accent: #6ea0ff; --warn: #ff9a5c; --warn-bg: #3a2a20;
-      --ok: #5fd07f; --field: #1f1f22;
+      --ok: #5fd07f; --ok-bg: #1f3326; --field: #1f1f22;
     }
   }
   * { box-sizing: border-box; }
@@ -883,8 +909,8 @@ PAGE = r"""<!doctype html>
   }
   button:hover:not(:disabled) { border-color: var(--accent); }
   button:disabled { opacity: .5; cursor: default; }
+  button.tool { font-size: 18px; line-height: 1; padding: 6px 9px; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.link { border: 0; background: none; color: var(--accent); padding: 0; font-size: 13px; }
   #summary { color: var(--muted); margin: 10px 0 18px; }
   #summary b.missing { color: var(--warn); }
   #msg { margin: 0 0 16px; padding: 12px 14px; border-radius: 10px;
@@ -893,12 +919,13 @@ PAGE = r"""<!doctype html>
   #msg ul { margin: 8px 0; padding-left: 20px; }
   #msg .actions { display: flex; gap: 8px; margin-top: 10px; }
   .day {
-    display: grid; grid-template-columns: 76px 64px 1fr 92px; gap: 10px;
+    display: grid; grid-template-columns: 76px 1fr 138px; gap: 10px;
     align-items: start; padding: 10px 12px; margin-bottom: 6px;
     background: var(--card); border: 1px solid var(--line);
     border-left: 4px solid transparent; border-radius: 10px;
   }
   .day.missing { border-left-color: var(--warn); background: var(--warn-bg); }
+  .day.uploaded { border-left-color: var(--ok); background: var(--ok-bg); }
   .day.today { border-color: var(--accent); border-left-color: var(--accent); }
   .day.weekend, .day.future, .day.skipped { opacity: .55; }
   .day.weekend:focus-within, .day.future:focus-within, .day.skipped:hover { opacity: 1; }
@@ -911,15 +938,26 @@ PAGE = r"""<!doctype html>
   textarea { resize: vertical; min-height: 34px; }
   input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
   input:disabled, textarea:disabled { opacity: .8; }
-  .state { padding-top: 6px; font-size: 13px; color: var(--muted); text-align: right; }
-  .state.missing { color: var(--warn); font-weight: 600; }
-  .state.uploaded { color: var(--ok); }
-  #setup { margin: 0 0 16px; padding: 14px 16px; border-radius: 10px;
+  .state { display: flex; justify-content: flex-end; align-items: center;
+           gap: 2px; min-height: 34px; }
+  .pill { font-size: 12px; line-height: 1; padding: 5px 9px; border-radius: 999px;
+          margin-left: 6px; white-space: nowrap; color: var(--muted);
+          background: color-mix(in srgb, var(--muted) 14%, transparent); }
+  .pill.edited { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+  button.icon { display: inline-flex; align-items: center; justify-content: center;
+                width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px;
+                background: none; color: var(--muted); opacity: .35; }
+  .day:hover button.icon, .day:focus-within button.icon { opacity: 1; }
+  button.icon:hover:not(:disabled) { color: var(--accent);
+                background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  button.icon svg { width: 15px; height: 15px; fill: none; stroke: currentColor;
+                    stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .panel { margin: 0 0 16px; padding: 14px 16px; border-radius: 10px;
            background: var(--card); border: 1px solid var(--line); }
-  #setup h2 { font-size: 17px; margin: 0 0 4px; }
-  #setup h3 { font-size: 14px; margin: 16px 0 4px; }
-  #setup .fields { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0 8px; }
-  #setup .fields input { flex: 1 1 200px; }
+  .panel h2 { font-size: 17px; margin: 0 0 4px; }
+  .panel h3 { font-size: 14px; margin: 16px 0 4px; }
+  .panel .fields { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0 8px; }
+  .panel .fields input { flex: 1 1 200px; }
   .hint { color: var(--muted); font-size: 13px; margin: 4px 0; }
   .hint.error { color: var(--warn); }
   .hint.ok { color: var(--ok); }
@@ -929,8 +967,20 @@ PAGE = r"""<!doctype html>
                border-top: 1px solid var(--line); padding-top: 6px; }
   .cmp .head { font-weight: 600; border-top: 0; padding-top: 0; }
   .cmp .none { color: var(--muted); }
-  #setup textarea { margin: 6px 0 8px; }
-  #setup .fields + button, #setup textarea + button { margin-right: 8px; }
+  .panel textarea { margin: 6px 0 8px; }
+  .panel .fields + button, .panel textarea + button { margin-right: 8px; }
+  .cal { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px;
+         max-width: 300px; margin: 10px 0 4px; }
+  .cal .dowhead { text-align: center; font-size: 12px; color: var(--muted); }
+  .cal button { padding: 9px 0; text-align: center; background: var(--field); }
+  .cal button.today { border-color: var(--accent); font-weight: 600; }
+  .cal button.off { background: var(--warn); border-color: var(--warn); color: #fff;
+                    font-weight: 600; opacity: 1; }
+  .cal button.filled:disabled { opacity: 1; color: var(--ok); border-style: dashed; }
+  .key { display: inline-block; width: 10px; height: 10px; border-radius: 3px;
+         margin: 0 4px 0 10px; border: 1px solid var(--line); }
+  .key.off { background: var(--warn); border-color: var(--warn); margin-left: 0; }
+  .key.filled { border: 1px dashed var(--ok); }
   @media (max-width: 560px) {
     .cmp { grid-template-columns: 1fr; }
     .cmp .head { display: none; }
@@ -938,8 +988,10 @@ PAGE = r"""<!doctype html>
     .cmp .yours::before { content: "Yours\A"; color: var(--muted); }
     .cmp .codex::before { content: "Codex\A"; color: var(--muted); }
     .cmp .yours, .cmp .codex { border-top: 0; padding-top: 0; }
-    .day { grid-template-columns: 70px 60px 1fr; }
-    .state { grid-column: 1 / -1; text-align: left; padding-top: 0; }
+    .day { grid-template-columns: 70px 1fr; }
+    .state { grid-column: 1 / -1; justify-content: flex-start; min-height: 0; }
+    .pill { margin-left: 0; margin-right: 6px; order: -1; }
+    .state:empty { display: none; }
   }
 </style>
 </head>
@@ -950,12 +1002,14 @@ PAGE = r"""<!doctype html>
     <h1 id="title"></h1>
     <button id="next" aria-label="Next month">&rarr;</button>
     <span class="spacer"></span>
-    <button id="setupBtn">Setup</button>
-    <button id="autofill">Autofill with Codex</button>
+    <button id="setupBtn" class="tool" title="Setup" aria-label="Setup">⚙️</button>
+    <button id="offBtn" class="tool" title="Days off: mark holidays or leave on a calendar, in any month" aria-label="Days off">🌴</button>
+    <button id="autofill" class="tool" aria-label="Autofill with Codex">✨</button>
     <button id="upload" class="primary">Upload to FreshBooks</button>
   </header>
   <p id="summary"></p>
-  <div id="setup" hidden></div>
+  <div id="setup" class="panel" hidden></div>
+  <div id="off" class="panel" hidden></div>
   <div id="msg" hidden></div>
   <div id="days"></div>
 </main>
@@ -963,6 +1017,7 @@ PAGE = r"""<!doctype html>
 const TOKEN = "__TOKEN__";
 let state = null;
 let jobRunning = false;
+const saving = new Set();   // saves that have not reached the server yet
 const $ = id => document.getElementById(id);
 
 async function call(method, path, body) {
@@ -995,6 +1050,8 @@ function showMsg(content, isError) {
 }
 const hideMsg = () => { $("msg").hidden = true; };
 
+// Days off are left out, and so are weekends unless one has something logged.
+function isShown(d) { return !d.skipped && (!d.weekend || !!d.notes.trim() || !!d.id); }
 function isMissing(d) { return !d.weekend && !d.future && !d.skipped && !d.notes.trim(); }
 
 function toMinutes(h) {
@@ -1006,7 +1063,8 @@ function toMinutes(h) {
 function renderSummary() {
   const logged = state.days.filter(d => d.notes.trim());
   const missing = state.days.filter(isMissing).length;
-  const waiting = logged.filter(d => !d.id || d.changed).length;
+  // A day that is being typed in counts too, so Upload is ready before the save lands.
+  const waiting = state.days.filter(d => d.draft || (d.notes.trim() && (!d.id || d.changed))).length;
   const off = state.days.filter(d => d.skipped).length;
   const mins = logged.reduce((t, d) => t + toMinutes(d.hours || state.default_hours), 0);
   const s = $("summary");
@@ -1021,10 +1079,11 @@ function renderSummary() {
     : !state.has_template ? "Choose a template in Setup first" : "";
   const af = $("autofill");
   af.disabled = !missing || jobRunning || !state.setup.has_codex;
-  af.title = !state.setup.has_codex ? "The Codex CLI is not installed"
+  af.title = "Autofill with Codex: " + (!state.setup.has_codex ? "the Codex CLI is not installed"
     : jobRunning ? "Codex is running"
-    : !missing ? "No missing weekdays in this month"
-    : `Ask Codex to fill the ${missing} missing weekday(s) from Jira, pull requests, Slack and Codex sessions`;
+    : !missing ? "no missing weekdays in this month"
+    : `ask Codex to fill the ${missing} missing weekday(s) from Jira, pull requests, Slack and Codex sessions`);
+  renderOff();
 }
 
 function showComparison(r) {
@@ -1057,7 +1116,7 @@ async function pollJob(initial) {
   if (state) renderSummary();
   if (st.running) {
     const t = `${Math.floor(st.elapsed / 60)}:${String(st.elapsed % 60).padStart(2, "0")}`;
-    showMsg(`Codex is ${st.test ? "regenerating" : "filling in"} ${st.month}… ${t}. This takes a few minutes; you can keep working.`);
+    showMsg(`Codex is ${st.date ? "redoing " + st.date : (st.test ? "regenerating " : "filling in ") + st.month}… ${t}. This takes a few minutes; you can keep working.`);
     return setTimeout(pollJob, 3000);
   }
   if (st.error) { if (!initial) showMsg(`Autofill failed: ${st.error}`, true); return; }
@@ -1069,23 +1128,27 @@ async function pollJob(initial) {
     if (document.activeElement) document.activeElement.blur();
     await load(state.month, true);
   }
+  if (r.redo) {
+    return showMsg(r.filled.length
+      ? `Codex rewrote ${r.filled[0]}. Check it before you upload.`
+      : `Codex found nothing for ${r.empty[0]}, so your notes were kept.`, !r.filled.length);
+  }
   const parts = [`Codex filled ${r.filled.length} day(s)${r.filled.length ? ": " + r.filled.join(", ") : ""}.`];
   if (r.filled.length) parts.push(" Check them before you upload.");
   if (r.empty.length) parts.push(el("p", {className: "hint", textContent: `Nothing found for: ${r.empty.join(", ")}`}));
   showMsg(parts);
 }
 
-async function startAutofill(test) {
+async function startAutofill(test, date) {
   if (document.activeElement) document.activeElement.blur();
-  await call("POST", "/api/autofill", {month: state.month, test});
+  await call("POST", "/api/autofill", {month: state.month, test, date});
   await pollJob();
 }
 $("autofill").onclick = () => startAutofill(false).catch(e => showMsg(e.message, true));
 
 function renderRow(d) {
   const row = el("div", {className: "day"});
-  const hours = el("input", {value: d.hours, placeholder: state.default_hours,
-                             ariaLabel: `Hours on ${d.date}`});
+  row.dataset.date = d.date;
   const notes = el("textarea", {value: d.notes, placeholder: "What did you do?",
                                 ariaLabel: `Activities on ${d.date}`});
   const st = el("div", {className: "state"});
@@ -1097,82 +1160,66 @@ function renderRow(d) {
     notes.placeholder = d.skipped ? "Day off" : "What did you do?";
     notes.rows = Math.max(1, notes.value.split("\n").length);
     const locked = !!d.id && !d.changed;
-    hours.disabled = notes.disabled = locked || d.skipped;
-    st.className = "state" + (locked ? " uploaded" : isMissing(d) ? " missing" : "");
+    row.classList.toggle("uploaded", locked);
+    notes.disabled = d.skipped;
     st.replaceChildren();
-    if (locked) {
-      st.append("Uploaded", el("br"), el("button", {className: "link", textContent: "Re-upload",
-        title: "Unlock this day so you can change it. The next upload replaces its FreshBooks entry.",
-        onclick: reopen}));
-    }
-    else if (d.id) st.textContent = "Upload again";
-    else if (d.skipped) {
-      st.append("Day off", el("br"), el("button", {className: "link", textContent: "Undo",
-        onclick: () => setSkip(false)}));
-    }
-    else if (d.notes.trim()) st.textContent = "Saved";
-    else if (!d.weekend) {
-      if (isMissing(d)) {
-        st.append("Missing", el("br"));
-        const prev = [...state.days].reverse().find(p => p.date < d.date && p.notes.trim());
-        if (prev) {
-          st.append(el("button", {className: "link", textContent: "Copy previous",
-            title: `Copy from ${prev.date}`,
-            onclick: () => { notes.value = prev.notes; hours.value = prev.hours; save(); }}),
-            el("br"));
-        }
-      }
-      st.append(el("button", {className: "link", textContent: "Day off",
-        title: "Holiday or nothing to bill: not counted as missing, never uploaded",
-        onclick: () => setSkip(true)}));
-    }
+    const icon = (label, title, path, onclick) => el("button", {className: "icon",
+      ariaLabel: label, title, onclick,
+      innerHTML: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${path}"/></svg>`});
+    const pill = (text, kind, title) => el("span", {className: "pill " + kind,
+      textContent: text, title: title || ""});
+    const redo = () => state.setup.has_codex && !d.future ? [icon("Redo this day with Codex",
+      "Redo with Codex: throw away these notes and have Codex write this day again from scratch",
+      "M13 8a5 5 0 1 1-1.6-3.7M13.2 2.4v2.9h-2.9",
+      () => startAutofill(false, d.date).catch(e => showMsg(e.message, true)))] : [];
+    if (locked) st.append(...redo());
+    else if (d.id) st.append(...redo(), pill("Edited", "edited",
+      "Changed after it was uploaded. The next upload replaces its FreshBooks entry."));
+    else if (d.skipped) st.append(pill("Day off", ""));
+    else if (d.notes.trim()) st.append(...redo(), pill("Saved", ""));
   }
 
-  async function reopen() {
-    try {
-      await call("POST", "/api/day", {date: d.date, hours: d.hours, notes: d.notes, reupload: true});
-      d.changed = true;
-      hideMsg();
-    } catch (e) { showMsg(`${d.date}: ${e.message}`, true); }
-    paint();
-    renderSummary();
-    if (d.changed) notes.focus();
+  let timer;
+  function save() {
+    clearTimeout(timer);
+    const p = doSave().finally(() => saving.delete(p));
+    saving.add(p);
+    return p;
   }
 
-  async function setSkip(on) {
+  async function doSave() {
+    d.draft = false;
+    if (notes.value === d.notes) return renderSummary();
     try {
-      await call("POST", "/api/day", {date: d.date, skip: on, hours: "", notes: ""});
-      d.skipped = on; d.notes = ""; d.hours = "";
-      notes.value = ""; hours.value = "";
-      hideMsg();
-    } catch (e) { showMsg(`${d.date}: ${e.message}`, true); }
-    paint();
-    renderSummary();
-  }
-
-  async function save() {
-    if (notes.value === d.notes && hours.value === d.hours) return;
-    try {
-      await call("POST", "/api/day", {date: d.date, hours: hours.value, notes: notes.value});
+      await call("POST", "/api/day",
+        // The hours are not shown: a day keeps what its log line says, or gets the template's.
+        // Changing an uploaded day marks it to replace its FreshBooks entry.
+        {date: d.date, hours: d.hours, notes: notes.value, reupload: !!d.id});
       d.notes = notes.value;
-      d.hours = notes.value.trim() ? (hours.value || state.default_hours) : "";
-      hours.value = d.hours;
+      if (d.id) d.changed = true;
+      d.hours = notes.value.trim() ? (d.hours || state.default_hours) : "";
       hideMsg();
     } catch (e) {
       showMsg(`${d.date}: ${e.message}`, true);
       // An uploaded day cannot be emptied: put back what is saved.
-      if (d.id) { notes.value = d.notes; hours.value = d.hours; }
+      if (d.id) notes.value = d.notes;
     }
     paint();
     renderSummary();
   }
 
-  notes.addEventListener("input", () => { notes.rows = Math.max(1, notes.value.split("\n").length); });
+  notes.addEventListener("input", () => {
+    notes.rows = Math.max(1, notes.value.split("\n").length);
+    d.draft = notes.value !== d.notes && !!notes.value.trim();
+    renderSummary();
+    // Save shortly after the typing stops; an emptied day waits for the click away.
+    clearTimeout(timer);
+    if (notes.value.trim()) timer = setTimeout(save, 800);
+  });
   notes.addEventListener("blur", save);
-  hours.addEventListener("blur", save);
   row.append(
     el("div", {className: "when"}, String(d.day), el("span", {className: "dow", textContent: d.dow})),
-    hours, notes, st);
+    notes, st);
   paint();
   return row;
 }
@@ -1260,7 +1307,7 @@ async function load(month, keepSetup) {
     state = await call("GET", "/api/month?m=" + (month || ""));
   } catch (e) { return showMsg(e.message, true); }
   $("title").textContent = state.title;
-  $("days").replaceChildren(...state.days.map(renderRow));
+  $("days").replaceChildren(...state.days.filter(isShown).map(renderRow));
   renderSummary();
   renderSetup();
   const needs = !state.logged_in || !state.has_template;
@@ -1269,6 +1316,55 @@ async function load(month, keepSetup) {
   if (first && $("setup").hidden) first.focus();
 }
 $("setupBtn").onclick = () => { $("setup").hidden = !$("setup").hidden; };
+
+function renderOff() {
+  if (!state) return;
+  const [y, m] = state.month.split("-").map(Number);
+  const cells = ["Mon", "Tue", "Wed", "Thu", "Fri"].map(n =>
+    el("div", {className: "dowhead", textContent: n}));
+  // Monday to Friday only; a month that starts on a weekend starts on its Monday.
+  for (let i = (new Date(y, m - 1, 1).getDay() + 6) % 7; i > 0 && i < 5; i--) cells.push(el("div"));
+  for (const d of state.days.filter(d => !d.weekend)) {
+    const filled = !!d.id || !!d.notes.trim();
+    const b = el("button", {textContent: String(d.day),
+      className: (d.skipped ? "off" : filled ? "filled" : "") + (d.today ? " today" : ""),
+      disabled: !d.skipped && filled,
+      ariaPressed: String(d.skipped),
+      ariaLabel: `${d.date}${d.skipped ? ", day off" : ""}`,
+      title: d.skipped ? "Day off. Click to undo" : filled ? "Already has notes"
+        : "Click to mark as a day off",
+      onclick: () => toggleOff(d)});
+    b.dataset.date = d.date;
+    cells.push(b);
+  }
+  $("off").replaceChildren(
+    el("h2", {textContent: `Days off in ${state.title}`}),
+    el("p", {className: "hint", textContent: "Click a day to mark it as a day off, click it again "
+      + "to undo. It works for any month, past or future: change the month with the arrows "
+      + "at the top."}),
+    el("div", {className: "cal"}, ...cells),
+    el("p", {className: "hint"}, el("span", {className: "key off"}), "day off",
+      el("span", {className: "key filled"}), "has notes, cannot be a day off"));
+}
+
+async function toggleOff(d) {
+  try {
+    await call("POST", "/api/day", {date: d.date, skip: !d.skipped, hours: "", notes: ""});
+    d.skipped = !d.skipped; d.notes = ""; d.hours = "";
+    hideMsg();
+  } catch (e) { showMsg(`${d.date}: ${e.message}`, true); }
+  // Only this day's row: another row may hold text that is still being saved.
+  const old = $("days").querySelector(`[data-date="${d.date}"]`);
+  if (old) old.remove();
+  if (isShown(d)) {
+    const after = [...$("days").children].find(r => r.dataset.date > d.date);
+    $("days").insertBefore(renderRow(d), after || null);
+  }
+  renderSummary();
+  const b = $("off").querySelector(`[data-date="${d.date}"]`);
+  if (b) b.focus();
+}
+$("offBtn").onclick = () => { $("off").hidden = !$("off").hidden; };
 
 function shift(n) {
   const [y, m] = state.month.split("-").map(Number);
@@ -1281,29 +1377,17 @@ $("next").onclick = () => shift(1);
 
 $("upload").onclick = async () => {
   if (document.activeElement) document.activeElement.blur();
-  showMsg("Checking FreshBooks…");
+  $("upload").disabled = true;
+  await Promise.all([...saving]);   // what was just typed goes up too
+  showMsg("Uploading to FreshBooks…");
   try {
-    const p = await call("POST", "/api/push", {month: state.month});
-    const parts = [];
-    if (p.skipped.length) parts.push(el("p", {textContent:
+    const p = await call("POST", "/api/push", {month: state.month, confirm: true});
+    await load(state.month);
+    const parts = [p.done.length ? `Uploaded ${p.done.length} day(s), ${p.total} hours.` : "Nothing to upload."];
+    if (p.skipped.length) parts.push(el("p", {className: "hint", textContent:
       `Skipped, FreshBooks already has entries: ${p.skipped.join(", ")}`}));
-    if (!p.plan.length) { parts.push("Nothing to upload."); return showMsg(parts); }
-    parts.unshift(
-      el("strong", {textContent: `Upload ${p.plan.length} day(s), ${p.total} hours?`}),
-      el("ul", null, ...p.plan.map(x => el("li", {textContent:
-        `${x.date}  ${x.hours}${x.again ? "  (replaces the uploaded entry)" : ""}`}))));
-    parts.push(el("div", {className: "actions"},
-      el("button", {className: "primary", textContent: "Upload", onclick: async ev => {
-        ev.target.disabled = true;
-        try {
-          const r = await call("POST", "/api/push", {month: state.month, confirm: true});
-          await load(state.month);
-          showMsg(`Uploaded ${r.done.length} day(s).`);
-        } catch (e) { await load(state.month); showMsg(e.message, true); }
-      }}),
-      el("button", {textContent: "Cancel", onclick: hideMsg})));
     showMsg(parts);
-  } catch (e) { showMsg(e.message, true); }
+  } catch (e) { await load(state.month); showMsg(e.message, true); }
 };
 
 load().then(() => pollJob(true));
