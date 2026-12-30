@@ -45,6 +45,7 @@ read the warning below. I mean it.
 - [Daily use](#daily-use)
 - [Autofill with Codex (optional)](#autofill-with-codex-optional)
 - [Upload at the end of the month](#upload-at-the-end-of-the-month)
+- [Send the month's hours (optional, mine)](#send-the-months-hours-optional-mine)
 - [Where your data lives](#where-your-data-lives)
 - [Update, stop, uninstall](#update-stop-uninstall)
 - [When something goes wrong](#when-something-goes-wrong)
@@ -267,6 +268,32 @@ What to know:
 - You can upload more than once a month. Only days that are new or edited
   are sent.
 - **Open FreshBooks afterwards and check the result.** I do, and so should you.
+
+## Send the month's hours (optional, mine)
+
+I invoice from a small dashboard of my own, so freshfreaks can send it the
+month's total hours, the number in the summary line as a decimal:
+
+- after every successful **Upload to FreshBooks**, and
+- by hand with **Send hours**, for the month on screen.
+
+It is always the full total, never a difference: the dashboard overwrites the
+earlier value for that month. Only the source (`freshfreaks`), the month and
+the hours are sent; no notes, tickets or names. The result shows in the page
+every time: "Sent, 104 hours" (and "replaced 96" when an earlier total was
+overwritten), the dashboard's reason when it refuses, or "Invoice already
+issued, number not changed". When the network fails it says so and nothing
+else changes: what was uploaded stays uploaded.
+
+The address and the key are in the settings file only
+(`~/.config/freshfreaks/config.json`), never in the code or a log:
+
+```json
+"dashboard": {"url": "https://.../hours", "key": "..."}
+```
+
+While either is missing, sending is off, nothing is sent anywhere, and the
+button says what to set. If you are not me, leave it off.
 
 ## Where your data lives
 

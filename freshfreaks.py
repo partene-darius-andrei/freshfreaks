@@ -353,6 +353,7 @@ def month_payload(cfg, month):
         "logged_in": bool(cfg.get("refresh_token") and cfg.get("business_id")),
         "has_template": bool(cfg.get("template")),
         "setup": setup_state(cfg),
+        "send": send_state(cfg),
     }
 
 
@@ -402,6 +403,9 @@ def web_push(cfg, data):
     if data.get("confirm"):
         out["done"] = [d.isoformat()
                        for d in execute_plan(cfg, month, days, plan)]
+        # The month's total changed: send it. Whatever comes of it, the upload above is done.
+        if out["done"] and send_state(cfg)["ready"]:
+            out["sent"] = send_hours(cfg, month)
     return out
 
 
@@ -790,10 +794,104 @@ def web_hint(cfg, data):
     return {"ok": True}
 
 
+# ---------- send the month's hours to my dashboard ----------
+
+SOURCE = "freshfreaks"   # fixed for this app
+SEND_TIMEOUT = 20
+SEND_OFF = ("Sending is off. Set {} in ~/.config/freshfreaks/config.json: "
+            '"dashboard": {{"url": "...", "key": "..."}}.')
+
+
+def dashboard_cfg(cfg):
+    """-> (url, key). Both live only in the settings file; neither is ever logged or shown."""
+    d = cfg.get("dashboard") or {}
+    return str(d.get("url") or "").strip(), str(d.get("key") or "").strip()
+
+
+def send_state(cfg):
+    """What the page may know: whether sending is on and what is missing. Never the values."""
+    url, key = dashboard_cfg(cfg)
+    missing = [n for n, v in (("dashboard.url", url), ("dashboard.key", key)) if not v]
+    return {"ready": not missing,
+            "off": SEND_OFF.format(" and ".join(missing)) if missing else ""}
+
+
+def to_minutes(h):
+    """The page's toMinutes: '40', '37:30' or '37.5' -> minutes."""
+    if not h:
+        return 0
+    if ":" in h:
+        a, b = h.split(":", 1)
+        return int(a) * 60 + int(b)
+    try:
+        return round(float(h) * 60)
+    except ValueError:
+        return 0
+
+
+def month_total(cfg, month):
+    """-> (hours, logged days). The total to invoice, computed as the page's summary line does:
+    the hours of every day of the month that has notes, here as a decimal number."""
+    p = month_payload(cfg, month)
+    logged = [d for d in p["days"] if d["notes"].strip()]
+    mins = sum(to_minutes(d["hours"] or p["default_hours"]) for d in logged)
+    hours = round(mins / 60, 2)
+    return (int(hours) if hours == int(hours) else hours), len(logged)
+
+
+def send_hours(cfg, month):
+    """Sends the month's full total. -> {"ok": bool, "text": str}; never raises for the network
+    or the server, and never puts the address or the key in the text."""
+    url, key = dashboard_cfg(cfg)
+    state = send_state(cfg)
+    if not state["ready"]:
+        return {"ok": False, "text": state["off"]}
+    local = url.startswith(("http://127.0.0.1:", "http://localhost:"))
+    if not (url.startswith("https://") or local):
+        return {"ok": False, "text": "Not sent: dashboard.url must start with https://."}
+    hours, logged = month_total(cfg, month)
+    if not logged:
+        return {"ok": False, "text": "Not sent: nothing is logged in this month."}
+    body = json.dumps({"source": SOURCE, "month": month, "hours": hours}).encode()
+    req = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=SEND_TIMEOUT) as r:
+                status, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read()
+    except (OSError, ValueError):
+        # No detail from the exception: it can carry the address.
+        return {"ok": False, "text": "Not sent: the dashboard could not be reached "
+                                     "(network). Nothing else changed."}
+    try:
+        data = json.loads(raw or b"{}")
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if status == 200:
+        text = f"Sent, {hours:g} hours"
+        if "replaced" in data:
+            text += f" (replaced {data['replaced']:g})" if isinstance(
+                data["replaced"], (int, float)) else " (replaced an earlier total)"
+        return {"ok": True, "text": text + "."}
+    if status == 409:
+        return {"ok": False, "text": "Invoice already issued, number not changed."}
+    if status in (400, 401):
+        return {"ok": False, "text": f"Not sent ({status}): {data.get('error') or 'no reason given'}."}
+    return {"ok": False, "text": f"Not sent: the dashboard answered {status}."}
+
+
+def web_send(cfg, data):
+    return send_hours(cfg, month_arg(data.get("month")))
+
+
 WEB_ACTIONS = {"/api/app": web_app, "/api/login": web_login,
                "/api/business": web_business, "/api/template": web_template,
                "/api/push": web_push, "/api/autofill": web_autofill,
-               "/api/hint": web_hint}
+               "/api/hint": web_hint, "/api/send": web_send}
 
 def serve(args):
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -916,6 +1014,7 @@ PAGE = r"""<!doctype html>
   #msg { margin: 0 0 16px; padding: 12px 14px; border-radius: 10px;
          background: var(--card); border: 1px solid var(--line); }
   #msg.error { border-color: var(--warn); color: var(--warn); }
+  #msg .senderr { color: var(--warn); }
   #msg ul { margin: 8px 0; padding-left: 20px; }
   #msg .actions { display: flex; gap: 8px; margin-top: 10px; }
   .day {
@@ -1005,6 +1104,7 @@ PAGE = r"""<!doctype html>
     <button id="setupBtn" class="tool" title="Setup" aria-label="Setup">⚙️</button>
     <button id="offBtn" class="tool" title="Days off: mark holidays or leave on a calendar, in any month" aria-label="Days off">🌴</button>
     <button id="autofill" class="tool" aria-label="Autofill with Codex">✨</button>
+    <button id="send">Send hours</button>
     <button id="upload" class="primary">Upload to FreshBooks</button>
   </header>
   <p id="summary"></p>
@@ -1077,6 +1177,11 @@ function renderSummary() {
   up.disabled = !waiting || !state.logged_in || !state.has_template;
   up.title = !state.logged_in ? "Connect to FreshBooks in Setup first"
     : !state.has_template ? "Choose a template in Setup first" : "";
+  const sd = $("send");
+  sd.textContent = state.send.ready ? "Send hours" : "Send hours (off)";
+  sd.title = state.send.ready
+    ? `Send this month's total, ${+(mins / 60).toFixed(2)} hours, to the dashboard`
+    : state.send.off;
   const af = $("autofill");
   af.disabled = !missing || jobRunning || !state.setup.has_codex;
   af.title = "Autofill with Codex: " + (!state.setup.has_codex ? "the Codex CLI is not installed"
@@ -1386,8 +1491,23 @@ $("upload").onclick = async () => {
     const parts = [p.done.length ? `Uploaded ${p.done.length} day(s), ${p.total} hours.` : "Nothing to upload."];
     if (p.skipped.length) parts.push(el("p", {className: "hint", textContent:
       `Skipped, FreshBooks already has entries: ${p.skipped.join(", ")}`}));
+    if (p.sent) parts.push(el("p", {className: p.sent.ok ? "hint" : "senderr",
+      textContent: "Dashboard: " + p.sent.text}));
     showMsg(parts);
   } catch (e) { await load(state.month); showMsg(e.message, true); }
+};
+
+// Sends the month's full total by hand. When sending is off, says what to set.
+$("send").onclick = async () => {
+  if (!state.send.ready) { showMsg(state.send.off, true); return; }
+  $("send").disabled = true;
+  await Promise.all([...saving]);   // what was just typed counts too
+  showMsg("Sending the month's hours…");
+  try {
+    const r = await call("POST", "/api/send", {month: state.month});
+    showMsg("Dashboard: " + r.text, !r.ok);
+  } catch (e) { showMsg(e.message, true); }
+  $("send").disabled = false;
 };
 
 load().then(() => pollJob(true));
